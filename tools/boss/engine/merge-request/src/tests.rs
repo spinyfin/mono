@@ -6,6 +6,7 @@ fn request() -> ClientMergeWhenReadyRequest {
         work_item_id: "item".into(),
         client_request_id: "request".into(),
         expected_head_sha: "head".into(),
+        design_plan_consent: None,
     }
 }
 

@@ -1121,6 +1121,7 @@ async fn get_work_item_and_remote_auth_enforcement() {
         owner_questions: vec![],
         document: None,
         review_guide_absence_reason: None,
+        design_plan_signoff: None,
     });
 
     let item = fixture
@@ -1752,6 +1753,7 @@ async fn merge_when_ready_validates_authorizes_and_honors_kill_switch() {
         owner_questions: vec![],
         document: None,
         review_guide_absence_reason: None,
+        design_plan_signoff: None,
     });
 
     // Unauthenticated remote device is rejected.
@@ -1762,6 +1764,7 @@ async fn merge_when_ready_validates_authorizes_and_honors_kill_switch() {
                 work_item_id: "task-1".into(),
                 client_request_id: "req-unauth".into(),
                 expected_head_sha: "sha-1".into(),
+                design_plan_consent: None,
             },
             None,
         ))
@@ -1777,6 +1780,7 @@ async fn merge_when_ready_validates_authorizes_and_honors_kill_switch() {
                 work_item_id: "task-1".into(),
                 client_request_id: "req-invalid".into(),
                 expected_head_sha: String::new(),
+                design_plan_consent: None,
             },
             None,
         ))
@@ -1793,6 +1797,7 @@ async fn merge_when_ready_validates_authorizes_and_honors_kill_switch() {
                 work_item_id: "task-1".into(),
                 client_request_id: "req-1".into(),
                 expected_head_sha: "sha-1".into(),
+                design_plan_consent: None,
             },
             Some(&paired.bearer_token),
         ))
@@ -1810,6 +1815,7 @@ async fn merge_when_ready_validates_authorizes_and_honors_kill_switch() {
                 work_item_id: "task-1".into(),
                 client_request_id: "req-1".into(),
                 expected_head_sha: "sha-1".into(),
+                design_plan_consent: None,
             }
         )]
     );
@@ -1824,6 +1830,7 @@ async fn merge_when_ready_validates_authorizes_and_honors_kill_switch() {
                 work_item_id: "task-1".into(),
                 client_request_id: "req-2".into(),
                 expected_head_sha: "sha-1".into(),
+                design_plan_consent: None,
             },
             Some(&paired.bearer_token),
         ))
@@ -1911,6 +1918,7 @@ async fn merge_when_ready_denies_local_worker_peer_and_revoked_device() {
                 work_item_id: "task-1".into(),
                 client_request_id: "req-worker".into(),
                 expected_head_sha: "sha-1".into(),
+                design_plan_consent: None,
             },
             None,
         ))
@@ -1968,6 +1976,7 @@ async fn merge_when_ready_denies_local_worker_peer_and_revoked_device() {
                 work_item_id: "task-1".into(),
                 client_request_id: "req-revoked".into(),
                 expected_head_sha: "sha-1".into(),
+                design_plan_consent: None,
             },
             Some(&paired.bearer_token),
         ))
@@ -2387,6 +2396,7 @@ async fn needs_attention_section_respects_old_client_filter_and_kill_switch() {
         owner_questions: vec![full.clone()],
         document: None,
         review_guide_absence_reason: None,
+        design_plan_signoff: None,
     });
 
     // Old phone sending empty sections only receives Ready and Working.

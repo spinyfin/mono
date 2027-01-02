@@ -398,6 +398,7 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
             },
             facts.pr_head_shas.get(&work_item_id).map(String::as_str),
             expected_head_sha.is_some(),
+            design_plan_consent.is_some(),
             use_shared_gates,
             &confirmed_revisions,
         ) {

@@ -55,9 +55,10 @@ struct FixtureBoardTransport: BoardTransport {
     func mergeWhenReady(
         workItemID: String,
         clientRequestID: String,
-        expectedHeadSHA: String
+        expectedHeadSHA: String,
+        designPlanConsent: Boss_Client_V1_DesignPlanMergeConsent?
     ) async throws -> Boss_Client_V1_MergeWhenReadyResponse {
-        let _ = (workItemID, clientRequestID, expectedHeadSHA)
+        let _ = (workItemID, clientRequestID, expectedHeadSHA, designPlanConsent)
         switch mergeBehavior {
         case .unimplemented:
             throw RPCError(code: .unimplemented, message: "merge-when-ready/1 is not available")
@@ -272,6 +273,94 @@ struct FixtureBoardTransport: BoardTransport {
         return cards
     }
 
+    private static let longScopeDecisions = [
+        "Decision S1: Keep the phone flow inside the existing work-item detail sheet instead of adding a second navigation destination, so the owner can read the brief, guide and plan disclosures without losing context.",
+        "Decision S2: Reuse the engine's pinned plan approval check rather than introducing a phone-specific approval record, so a Mac merge and an iPhone merge authorize exactly the same proposal and head.",
+        "Decision S3: Send the disclosures only on the unary work-item detail response, leaving them out of the navigator stream so long scope decisions do not inflate every board update.",
+        "Decision S4: Capture the proposal, pull request and reviewed head when the confirmation opens, then send that captured copy even if the live board changes while the alert is up.",
+        "Decision S5: Let the engine refuse a stale or mismatched consent instead of trying to merge and repair, so the phone reloads the current disclosures and asks the owner to review them again.",
+        "Decision S6: Keep the confirmation short because the full decisions are already numbered in the scrolling sheet; the alert states the plan size, decision count and what Merge approves.",
+        "Decision S7: Leave revision requests, deletion signoff and plan editorial review on their existing surfaces, keeping this change focused on reviewing and approving plan disclosures by merging.",
+        "Decision S8: Use the same state vocabulary as the Mac app for pending merge, merge requested, stale head and approved, so both clients describe one engine-owned lifecycle.",
+        "Decision S9: Preserve the older-client refusal path by treating a request without consent as unable to approve a pending plan, while ordinary PRs keep their existing behavior.",
+        "Decision S10: Cover the new wire fields, engine admission and captured-consent path with hermetic tests, then attach light and dark iPhone captures with representative fixture data.",
+    ]
+
+    private static func designPlanSignoff(
+        state: Boss_Client_V1_DesignPlanMergeSignoffState,
+        head: String,
+        sizeSummary: String,
+        sizeNote: String?,
+        decisions: [String],
+        approvalStatement: String
+    ) -> Boss_Client_V1_DesignPlanMergeSignoff {
+        var signoff = Boss_Client_V1_DesignPlanMergeSignoff()
+        signoff.state = state
+        signoff.proposalID = "prp_fixture_plan"
+        signoff.reviewedPrURL = "https://github.com/spinyfin/mono/pull/1470"
+        signoff.reviewedPrHeadSha = head
+        signoff.currentPrHeadSha = state == .staleHead ? "b2c3d4e5f6a1" : head
+        signoff.inScopeEntryCount = 12
+        signoff.deferredEntryCount = 2
+        signoff.estimatedChangedFiles = 31
+        signoff.estimatedChangedLines = 840
+        signoff.sizeSignoffRequired = true
+        if let sizeNote {
+            signoff.sizeNote = sizeNote
+        }
+        signoff.sizeSummary = sizeSummary
+        signoff.scopeDecisions = decisions
+        signoff.approvalStatement = approvalStatement
+        signoff.blocksMerge = state == .staleHead
+        if state == .staleHead {
+            signoff.mergeBlockedReason = "This design’s plan is being re-checked on the new commit; wait for the review to finish before merging."
+        }
+        return signoff
+    }
+
+    static func designPlanSignoff(for scene: SimulatorCapture.Scene) -> Boss_Client_V1_DesignPlanMergeSignoff? {
+        switch scene {
+        case .workDetailPlanDecisions, .workDetailPlanConfirmation:
+            return designPlanSignoff(
+                state: .pendingMerge,
+                head: "a1b2c3d4e5f6",
+                sizeSummary: "12 implementation tasks (~31 files, ~840 lines) + 2 deferred",
+                sizeNote: "The plan is larger than one capability; review the sizing note before approving it.",
+                decisions: longScopeDecisions,
+                approvalStatement: "Choosing Merge approves this 12-task (~31 files) implementation plan and the 10 scope decisions below for commit a1b2c3d, creating those tasks once the design PR merges."
+            )
+        case .workDetailPlanSizeOnly:
+            return designPlanSignoff(
+                state: .pendingMerge,
+                head: "a1b2c3d4e5f6",
+                sizeSummary: "12 implementation tasks (~31 files, ~840 lines) + 2 deferred",
+                sizeNote: "The plan is larger than one capability; review the sizing note before approving it.",
+                decisions: [],
+                approvalStatement: "Choosing Merge approves this 12-task (~31 files) implementation plan for commit a1b2c3d and creates those tasks once the design PR merges."
+            )
+        case .workDetailPlanStale:
+            return designPlanSignoff(
+                state: .staleHead,
+                head: "a1b2c3d4e5f6",
+                sizeSummary: "12 implementation tasks (~31 files, ~840 lines) + 2 deferred",
+                sizeNote: nil,
+                decisions: longScopeDecisions,
+                approvalStatement: "The design PR moved from reviewed commit a1b2c3d to b2c3d4e. Previous plan signoff no longer applies; Boss is re-reviewing the updated design before Merge can approve it."
+            )
+        case .workDetailPlanMergeRequested:
+            return designPlanSignoff(
+                state: .mergeRequested,
+                head: "a1b2c3d4e5f6",
+                sizeSummary: "12 implementation tasks (~31 files, ~840 lines) + 2 deferred",
+                sizeNote: nil,
+                decisions: longScopeDecisions,
+                approvalStatement: "Merge requested — plan size and scope disclosures are approved for commit a1b2c3d. Tasks will be created once this commit merges."
+            )
+        default:
+            return nil
+        }
+    }
+
     func getWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem {
         let allCards =
             Self.questionCards(productID: "prod-mono") + [Self.stuckPlanCard(productID: "prod-mono")]
@@ -319,6 +408,22 @@ struct FixtureBoardTransport: BoardTransport {
         }
         if let reason = Self.guideAbsenceReason(for: workItemID) {
             item.reviewGuideAbsenceReason = reason
+        }
+        if let signoff = Self.designPlanSignoff(for: scene) {
+            item.designPlanSignoff = signoff
+            switch scene {
+            case .workDetailPlanMergeRequested:
+                item.card.merge.state = .requested
+                item.card.merge.canMerge = false
+                item.card.merge.detail = "Merge requested; Boss is checking merge readiness."
+            case .workDetailPlanStale:
+                item.card.merge.state = .none
+                item.card.merge.canMerge = false
+                item.card.merge.refusalReason = .planApprovalRequired
+                item.card.merge.refusalDetail = signoff.mergeBlockedReason
+            default:
+                break
+            }
         }
         return item
     }

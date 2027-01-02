@@ -7,10 +7,17 @@ import XCTest
 
 @testable import BossIOS
 
+private struct RecordedDesignPlanConsent: Equatable, Sendable {
+    let proposalID: String
+    let prURL: String
+    let reviewedHeadSHA: String
+}
+
 private struct RecordedMergeRequest: Equatable, Sendable {
     let workItemID: String
     let clientRequestID: String
     let expectedHeadSHA: String
+    let designPlanConsent: RecordedDesignPlanConsent?
 }
 
 private final class StubBoardTransport: BoardTransport, Sendable {
@@ -89,12 +96,20 @@ private final class StubBoardTransport: BoardTransport, Sendable {
     func mergeWhenReady(
         workItemID: String,
         clientRequestID: String,
-        expectedHeadSHA: String
+        expectedHeadSHA: String,
+        designPlanConsent: Boss_Client_V1_DesignPlanMergeConsent?
     ) async throws -> Boss_Client_V1_MergeWhenReadyResponse {
         let recorded = RecordedMergeRequest(
             workItemID: workItemID,
             clientRequestID: clientRequestID,
-            expectedHeadSHA: expectedHeadSHA
+            expectedHeadSHA: expectedHeadSHA,
+            designPlanConsent: designPlanConsent.map {
+                RecordedDesignPlanConsent(
+                    proposalID: $0.proposalID,
+                    prURL: $0.prURL,
+                    reviewedHeadSHA: $0.reviewedHeadSha
+                )
+            }
         )
         mergeCalls.withLock { $0.append(recorded) }
         return try await mergeHandler(recorded)
@@ -845,6 +860,32 @@ private func makeWorkItem(for card: Boss_Client_V1_NavigatorCard, workItemID: St
     item.status = "in_review"
     item.card = card
     return item
+}
+
+private func makeDesignPlanSignoff(
+    proposalID: String,
+    state: Boss_Client_V1_DesignPlanMergeSignoffState = .pendingMerge,
+    head: String = "sha-ready-1",
+    sizeSummary: String = "2 implementation tasks (~4 files, ~80 lines)",
+    scopeDecisions: [String] = [
+        "Decision S1: Keep the phone flow in the existing work-item sheet.",
+        "Decision S2: Reuse the engine's pinned plan approval check.",
+    ]
+) -> Boss_Client_V1_DesignPlanMergeSignoff {
+    var signoff = Boss_Client_V1_DesignPlanMergeSignoff()
+    signoff.state = state
+    signoff.proposalID = proposalID
+    signoff.reviewedPrURL = "https://github.com/spinyfin/mono/pull/99"
+    signoff.reviewedPrHeadSha = head
+    signoff.currentPrHeadSha = head
+    signoff.inScopeEntryCount = 2
+    signoff.estimatedChangedFiles = 4
+    signoff.estimatedChangedLines = 80
+    signoff.sizeSignoffRequired = true
+    signoff.sizeSummary = sizeSummary
+    signoff.scopeDecisions = scopeDecisions
+    signoff.approvalStatement = "Choosing Merge approves this plan."
+    return signoff
 }
 
 @MainActor
@@ -2171,6 +2212,97 @@ final class MergeWhenReadyControllerTests: XCTestCase {
             transport.recordedMergeCalls.first?.clientRequestID,
             transport.recordedMergeCalls.last?.clientRequestID
         )
+    }
+
+    func testCapturedPlanConsentAndShortConfirmationAreUsed() async throws {
+        let card = makeReadyCardWithMerge()
+        let first = makeDesignPlanSignoff(proposalID: "prp_first")
+        var firstitem = makeWorkItem(for: card)
+        firstitem.designPlanSignoff = first
+        let transport = StubBoardTransport(
+            hasCapability: { _ in true },
+            mergeWhenReady: { _ in
+                Boss_Client_V1_MergeWhenReadyResponse.with { $0.outcome = .accepted }
+            }
+        )
+        let controller = MergeWhenReadyController(
+            card: card,
+            board: WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+        )
+        controller.applyLoaded(workItem: firstitem, hasCapability: true)
+        controller.requestConfirmation()
+        let pending = try XCTUnwrap(controller.pendingConfirmation)
+        XCTAssertEqual(
+            pending.designPlanConsent,
+            WorkDesignPlanSignoff.Consent(
+                proposalID: "prp_first",
+                prURL: "https://github.com/spinyfin/mono/pull/99",
+                reviewedHeadSHA: "sha-ready-1"
+            )
+        )
+        XCTAssertTrue(pending.message.contains("2 implementation tasks"))
+        XCTAssertTrue(pending.message.contains("2 scope decisions"))
+        XCTAssertTrue(pending.message.contains("Merging approves this plan"))
+
+        // A refreshed plan on the same head does not change what was captured
+        // when the confirmation opened.
+        var refreshed = makeWorkItem(for: card)
+        refreshed.designPlanSignoff = makeDesignPlanSignoff(proposalID: "prp_second")
+        controller.applyLoaded(workItem: refreshed, hasCapability: true)
+        await controller.confirmMerge(pending)
+
+        XCTAssertEqual(transport.recordedMergeCalls.count, 1)
+        XCTAssertEqual(
+            transport.recordedMergeCalls.first?.designPlanConsent,
+            RecordedDesignPlanConsent(
+                proposalID: "prp_first",
+                prURL: "https://github.com/spinyfin/mono/pull/99",
+                reviewedHeadSHA: "sha-ready-1"
+            )
+        )
+    }
+
+    func testChangedPlanAfterConfirmationReloadsNewDisclosures() async throws {
+        let card = makeReadyCardWithMerge()
+        var first = makeWorkItem(for: card)
+        first.designPlanSignoff = makeDesignPlanSignoff(proposalID: "prp_before")
+        var refreshed = makeWorkItem(for: card)
+        refreshed.designPlanSignoff = makeDesignPlanSignoff(
+            proposalID: "prp_after",
+            scopeDecisions: ["Decision S3: The replacement scope decision."]
+        )
+        let current = Mutex(first)
+        let transport = StubBoardTransport(
+            getWorkItem: { _ in current.withLock { $0 } },
+            hasCapability: { _ in true },
+            mergeWhenReady: { _ in
+                Boss_Client_V1_MergeWhenReadyResponse.with {
+                    $0.outcome = .refused
+                    $0.refusalReason = .planApprovalRequired
+                    $0.detail = "This merge request no longer matches the plan disclosures you reviewed; refresh Review and merge again."
+                }
+            }
+        )
+        let controller = MergeWhenReadyController(
+            card: card,
+            board: WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+        )
+        controller.applyLoaded(workItem: first, hasCapability: true)
+        controller.requestConfirmation()
+        let pending = try XCTUnwrap(controller.pendingConfirmation)
+
+        current.withLock { $0 = refreshed }
+        await controller.confirmMerge(pending)
+
+        XCTAssertEqual(controller.loadedWorkItem?.designPlanSignoff.proposalID, "prp_after")
+        XCTAssertEqual(
+            transport.recordedMergeCalls.first?.designPlanConsent?.proposalID,
+            "prp_before"
+        )
+        guard case let .refused(message) = controller.feedbackBanner else {
+            return XCTFail("Expected a refusal after the plan changed")
+        }
+        XCTAssertTrue(message.contains("no longer matches"))
     }
 
     func testDetailSectionOnlyShowsLongerExplanationBeyondHeadline() {

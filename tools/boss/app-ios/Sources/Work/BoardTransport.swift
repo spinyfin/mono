@@ -142,7 +142,8 @@ protocol BoardTransport: Sendable {
     func mergeWhenReady(
         workItemID: String,
         clientRequestID: String,
-        expectedHeadSHA: String
+        expectedHeadSHA: String,
+        designPlanConsent: Boss_Client_V1_DesignPlanMergeConsent?
     ) async throws -> Boss_Client_V1_MergeWhenReadyResponse
     func answerOwnerQuestion(
         questionID: String,
@@ -195,9 +196,10 @@ extension BoardTransport {
     func mergeWhenReady(
         workItemID: String,
         clientRequestID: String,
-        expectedHeadSHA: String
+        expectedHeadSHA: String,
+        designPlanConsent: Boss_Client_V1_DesignPlanMergeConsent?
     ) async throws -> Boss_Client_V1_MergeWhenReadyResponse {
-        let _ = (workItemID, clientRequestID, expectedHeadSHA)
+        let _ = (workItemID, clientRequestID, expectedHeadSHA, designPlanConsent)
         throw RPCError(code: .unimplemented, message: "merge-when-ready/1 is not available")
     }
 
@@ -338,12 +340,16 @@ struct LiveBoardTransport: BoardTransport {
     func mergeWhenReady(
         workItemID: String,
         clientRequestID: String,
-        expectedHeadSHA: String
+        expectedHeadSHA: String,
+        designPlanConsent: Boss_Client_V1_DesignPlanMergeConsent?
     ) async throws -> Boss_Client_V1_MergeWhenReadyResponse {
         var request = Boss_Client_V1_MergeWhenReadyRequest()
         request.workItemID = workItemID
         request.clientRequestID = clientRequestID
         request.expectedHeadSha = expectedHeadSHA
+        if let designPlanConsent {
+            request.designPlanConsent = designPlanConsent
+        }
         return try await channel.call(retry: .never) { [request] client in
             try await Boss_Client_V1_BoardService.Client(wrapping: client).mergeWhenReady(request)
         }

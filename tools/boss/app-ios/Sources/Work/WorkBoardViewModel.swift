@@ -323,12 +323,14 @@ final class WorkBoardViewModel {
     func mergeWhenReady(
         workItemID: String,
         clientRequestID: String,
-        expectedHeadSHA: String
+        expectedHeadSHA: String,
+        designPlanConsent: Boss_Client_V1_DesignPlanMergeConsent?
     ) async throws -> Boss_Client_V1_MergeWhenReadyResponse {
         try await transport.mergeWhenReady(
             workItemID: workItemID,
             clientRequestID: clientRequestID,
-            expectedHeadSHA: expectedHeadSHA
+            expectedHeadSHA: expectedHeadSHA,
+            designPlanConsent: designPlanConsent
         )
     }
 

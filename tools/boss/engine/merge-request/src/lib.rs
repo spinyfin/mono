@@ -17,6 +17,7 @@ const MAX_CACHED_IDEMPOTENCY_RESPONSES: usize = 4096;
 struct RequestFingerprint {
     work_item_id: String,
     expected_head_sha: String,
+    design_plan_consent: Option<(String, String, String)>,
 }
 
 type InFlightResult = Result<ClientMergeWhenReadyResponse, GrpcStatus>;
@@ -148,6 +149,13 @@ impl PhoneMergeIdempotencyStore {
         let fingerprint = RequestFingerprint {
             work_item_id: request.work_item_id.clone(),
             expected_head_sha: request.expected_head_sha.clone(),
+            design_plan_consent: request.design_plan_consent.as_ref().map(|consent| {
+                (
+                    consent.proposal_id.clone(),
+                    consent.pr_url.clone(),
+                    consent.reviewed_head_sha.clone(),
+                )
+            }),
         };
         let mut rx = match self.lookup_or_begin(&key, &fingerprint)? {
             IdempotencyAction::Replay(response) => return Ok(response),

@@ -32,6 +32,7 @@ fn request(root: &str, token: &str, head: &str) -> ClientMergeWhenReadyRequest {
         work_item_id: root.into(),
         client_request_id: token.into(),
         expected_head_sha: head.into(),
+        design_plan_consent: None,
     }
 }
 
