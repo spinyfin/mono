@@ -272,7 +272,7 @@ Left out of the four-PR plan per the repo owner's 2026-12-24 decision, with no p
 
 ## Risks / open questions
 
-- **Open owner question (in sibling `.attentions.json`):** confirm the initial five-endpoint provider list before PR 3 hard-codes it.
+- **Open owner question:** confirm the initial five-endpoint provider list before PR 3 hard-codes it.
 - **Unobserved "no compliant provider" body.** Classifier errs toward a 30-minute hold; live-check step 4 captures the real body.
 - **Regional endpoint slug matching.** Whether `doubleword/fp8` also matches its regional fp8 endpoints is undocumented; all regional fp8 endpoints are ZDR and fp8. Checked in live-check step 3.
 - **Driver outside the seven-share split.** `openrouter` is the first driver never in the split; PR 3 tests pinning, holding and the limit explicitly.

@@ -810,4 +810,4 @@ Scope: deferred (future / not a v1 blocker) — reversible and not needed for v1
 
 **Dependencies:** _Parking UI in the macOS app_, _Parking atrophy across every upkeep producer_.
 
-Scope: deferred (future / not a v1 blocker) — pending the owner's decision in the questions manifest; v1 keeps the two flags orthogonal
+Scope: deferred (future / not a v1 blocker) — pending the owner's decision on whether to keep the existing `deferred` flag separate from parking (v1 as written), fold `deferred` into parking in v1, or fold it later after parking ships; v1 keeps the two flags orthogonal

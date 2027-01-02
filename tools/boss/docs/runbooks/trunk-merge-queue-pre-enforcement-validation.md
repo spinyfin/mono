@@ -90,9 +90,8 @@ intent are a documented no-op).
 This checklist is the gate for
 [design item 10](../designs/trunk-merge-queue-integration-queue-backed-merges-merging-ui.md#proposed-implementation-task-breakdown)'s
 enforcement flip. Do not proceed to branch-protection changes on
-`brianduff/flunge` until every step above is confirmed green. The design's
-attentions file
-([`trunk-merge-queue-integration-queue-backed-merges-merging-ui.attentions.json`](../designs/trunk-merge-queue-integration-queue-backed-merges-merging-ui.attentions.json))
-also has an open question on _when_ to flip relative to this bake period —
-resolve that alongside recording these results, before running the flag-day
-sequence.
+`brianduff/flunge` until every step above is confirmed green. The enforcement
+flip itself was executed on 2026-07-22 (flunge `main` has been queue-only since
+then); the deliberate scratch-PR eviction in Step 2 is still outstanding. See
+[the design's flag-day section](../designs/trunk-merge-queue-integration-queue-backed-merges-merging-ui.md#misconfiguration-detection-and-enforcement-flag-day)
+for details.

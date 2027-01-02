@@ -305,7 +305,10 @@ Reveal keeps its existing completion contract (acknowledge only when the viewpor
 | Supported OS coverage                                                                        | The deployment floor is macOS 15, but only the worker host's OS is available to automated runs. Asked as an explicit question.                                                                                                                        |
 | tmux history claim is wrong (surface does hold unique scrollback)                            | Checked in the repeated tear-off row. If it fails, the re-parenting optimisation becomes required rather than optional, still inside the service.                                                                                                     |
 
-Questions for the repo owner are in the sibling `native-window-tabs-with-tear-off.attentions.json`: the ownership policy, and which macOS versions must pass before default-on.
+Questions for the repo owner:
+
+- Should the live terminal follow the tab currently showing Agents (staying put when two windows show it at once), as this design proposes, or stay in its first window until the user presses Move Terminal Here, as the earlier investigation recommended?
+- Before default-on, must the acceptance matrix pass only on the worker host's macOS version, or also on macOS 15, the oldest supported version?
 
 ## Proposed implementation task breakdown
 
