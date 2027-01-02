@@ -753,11 +753,6 @@ impl WorkDb {
         get_spoke_applied_write_on(&conn, application_key)
     }
 
-    pub fn record_spoke_applied_write(&self, write: &SpokeAppliedWrite) -> Result<()> {
-        let conn = self.connect()?;
-        insert_spoke_applied_write_on(&conn, write)
-    }
-
     /// Persist the latest main-session turn for a spoke-supervised run.
     pub fn upsert_spoke_turn_state(&self, state: &SpokeTurnState) -> Result<()> {
         self.connect()?.execute(

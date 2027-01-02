@@ -345,6 +345,7 @@ fn load_config(conn: &Connection) -> Result<KiroConcurrencyConfig> {
     }
 }
 
+#[cfg(test)]
 fn store_config(conn: &Connection, config: &KiroConcurrencyConfig) -> Result<()> {
     conn.execute(
         "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -1162,12 +1163,14 @@ pub(crate) fn wait_for_headroom_for(driver: &str, split: Option<DriverTrafficSpl
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    pub fn kiro_concurrency_status(&self) -> Result<Option<KiroConcurrencyLimit>> {
+    #[cfg(test)]
+    pub(crate) fn kiro_concurrency_status(&self) -> Result<Option<KiroConcurrencyLimit>> {
         let conn = self.connect()?;
         status(&conn, boss_engine_utils::epoch_time::now_epoch_secs())
     }
 
-    pub fn set_kiro_concurrency_config(&self, config: KiroConcurrencyConfig) -> Result<KiroConcurrencyConfig> {
+    #[cfg(test)]
+    pub(crate) fn set_kiro_concurrency_config(&self, config: KiroConcurrencyConfig) -> Result<KiroConcurrencyConfig> {
         let conn = self.connect()?;
         let config = config.clamped();
         store_config(&conn, &config)?;
@@ -1256,7 +1259,7 @@ impl WorkDb {
         Ok(())
     }
 
-    pub fn bedrock_concurrency_cap_enabled(&self) -> Result<bool> {
+    pub(crate) fn bedrock_concurrency_cap_enabled(&self) -> Result<bool> {
         bedrock_concurrency_cap_enabled(&*self.connect()?)
     }
 

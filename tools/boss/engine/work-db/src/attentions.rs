@@ -465,7 +465,8 @@ impl WorkDb {
     /// Submit durable question answers left by a restart or a transient failure.
     /// Each action rechecks terminal state inside its transaction, so concurrent
     /// submission cannot produce duplicate work. Failures retain the answers.
-    pub fn submit_resolved_question_groups(
+    #[cfg(test)]
+    pub(crate) fn submit_resolved_question_groups(
         &self,
         checker: &dyn PrStateChecker,
     ) -> Result<Vec<Result<ActionedAttentionGroup>>> {
@@ -665,7 +666,8 @@ impl WorkDb {
     /// Mark one attention member (`atn_…`) as `withdrawn` and recompute its
     /// group's state (closing the group once every member is withdrawn or
     /// dismissed).
-    pub fn withdraw_attention(&self, id: &str, reason: Option<String>) -> Result<AttentionGroup> {
+    #[cfg(test)]
+    pub(crate) fn withdraw_attention(&self, id: &str, reason: Option<String>) -> Result<AttentionGroup> {
         self.set_member_answer_state(
             id,
             "withdrawn",

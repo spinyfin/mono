@@ -624,7 +624,7 @@ where
 /// `archived` satisfy for every work item (Q4 / Q10); revision dependents
 /// additionally evaluate same-chain `in_review`, dead-writer, and conflict
 /// ordering rules through [`deps::gating_prereqs_for`].
-pub fn compute_gated_work_item_ids(conn: &Connection) -> Result<HashSet<String>> {
+pub(crate) fn compute_gated_work_item_ids(conn: &Connection) -> Result<HashSet<String>> {
     let mut ids: HashSet<String> = HashSet::new();
     let mut stmt = conn.prepare(
         "SELECT DISTINCT d.dependent_id, dep.kind
@@ -1072,7 +1072,7 @@ pub enum DependencyUnblockOutcome {
 }
 
 impl DependencyUnblockOutcome {
-    pub fn is_unblocked(self) -> bool {
+    pub(crate) fn is_unblocked(self) -> bool {
         self == Self::Unblocked
     }
 }
@@ -1269,7 +1269,7 @@ pub(crate) fn maybe_engine_unblock_dependent_with_attribution(
 /// check is the safety net — a regressed prereq immediately re-gates
 /// any future dispatch of its dependents — so the cascade can stay
 /// purely additive.
-pub fn cascade_dependents_after_prereq_status_change(
+pub(crate) fn cascade_dependents_after_prereq_status_change(
     pending: &mut PendingEvents,
     conn: &Connection,
     prereq_id: &str,

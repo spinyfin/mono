@@ -68,7 +68,7 @@ pub fn register_metrics(registry: &boss_metrics::Registry) {
     registry.register_gauge(&DB_READ_HEAVIEST_HOLD_PAGES);
 }
 
-pub fn heavy_hold_pages() -> u64 {
+pub(crate) fn heavy_hold_pages() -> u64 {
     static PAGES: LazyLock<u64> =
         LazyLock::new(|| boss_engine_utils::env_parse::env_parsed_or(HEAVY_HOLD_PAGES_ENV, DEFAULT_HEAVY_HOLD_PAGES));
     (*PAGES).max(1)
@@ -323,7 +323,8 @@ pub struct Measured {
 
 impl Measured {
     /// The statement text that read the most pages in any one hold.
-    pub fn top_statement(&self) -> Option<&StatementReads> {
+    #[cfg(test)]
+    pub(crate) fn top_statement(&self) -> Option<&StatementReads> {
         self.holds
             .iter()
             .filter_map(|(_, reads)| reads.top.as_ref())
@@ -465,7 +466,7 @@ pub struct CallerReads {
 }
 
 /// Drain the interval: total pages, heavy holds, and callers by pages read.
-pub fn take_summary() -> (u64, u64, Vec<CallerReads>) {
+pub(crate) fn take_summary() -> (u64, u64, Vec<CallerReads>) {
     let window = std::mem::take(&mut *WINDOW.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
     let mut callers: Vec<_> = window
         .into_iter()

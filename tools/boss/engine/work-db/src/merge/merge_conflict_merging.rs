@@ -762,14 +762,7 @@ impl WorkDb {
         start(&conn, id, pr_url, base)
     }
 
-    /// Put the card into `resolving_conflicts` and record (or replace) its
-    /// standing merge request in a single transaction. If either write fails,
-    /// neither takes effect.
-    pub fn start_merge_conflict_resolution_with_intent(&self, id: &str, pr_url: &str, base: &str) -> Result<bool> {
-        self.start_merge_conflict_resolution_with_intent_at_head(id, pr_url, base, None)
-    }
-
-    pub fn start_merge_conflict_resolution_with_intent_at_head(
+    pub(crate) fn start_merge_conflict_resolution_with_intent_at_head(
         &self,
         id: &str,
         pr_url: &str,

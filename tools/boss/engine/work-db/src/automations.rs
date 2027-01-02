@@ -140,7 +140,8 @@ impl WorkDb {
     }
 
     /// List all automations for a product, ordered by `created_at ASC`.
-    pub fn list_automations(&self, product_id: &str) -> Result<Vec<boss_protocol::Automation>> {
+    #[cfg(test)]
+    pub(crate) fn list_automations(&self, product_id: &str) -> Result<Vec<boss_protocol::Automation>> {
         let conn = self.connect()?;
         ensure_product_exists(&conn, product_id)?;
 
@@ -916,31 +917,6 @@ impl WorkDb {
         let updated = finalize_triage_run_in(&tx, triage_execution_id, outcome, produced_task_id, detail)?;
         tx.commit()?;
         Ok(updated)
-    }
-
-    /// Stamp a human-readable reason onto the `automation_runs` row for a
-    /// triage execution that has been deferred (e.g. pool exhausted) but not
-    /// yet finalised. Only writes when the existing `detail` is NULL or empty
-    /// so that a later `finalize_automation_triage_run` call carrying a more
-    /// specific reason always wins.
-    ///
-    /// Returns `true` when a row was updated, `false` when no matching row
-    /// exists yet (the scheduler records the row at fire time, but there is a
-    /// brief window before that write completes).
-    pub fn update_automation_run_detail_for_triage_execution(
-        &self,
-        triage_execution_id: &str,
-        detail: &str,
-    ) -> Result<bool> {
-        let conn = self.connect()?;
-        let rows_changed = conn.execute(
-            "UPDATE automation_runs
-                SET detail = ?2
-              WHERE triage_execution_id = ?1
-                AND (detail IS NULL OR detail = '')",
-            params![triage_execution_id, detail],
-        )?;
-        Ok(rows_changed > 0)
     }
 
     /// Mark a triage execution's `automation_runs` row as `pool_throttled` —

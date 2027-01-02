@@ -46,7 +46,7 @@ impl WorkDb {
     /// [`Self::record_semantic_progress`] stamped with the time the event was
     /// observed rather than now. A replayed event from a spoke carries its
     /// original time; the checkpoint never moves backwards.
-    pub fn record_semantic_progress_observed(
+    pub(crate) fn record_semantic_progress_observed(
         &self,
         execution_id: &str,
         event: &WorkerEvent,
@@ -150,24 +150,6 @@ impl WorkDb {
                 }
                 Ok(true)
             })
-    }
-
-    /// Stamp driver progress time alone, leaving both conditions as stored.
-    /// For an event the reducer refused as stale: it still proves the worker
-    /// is alive, but describes a state the worker has already left.
-    pub fn record_semantic_progress_stamp(&self, execution_id: &str) -> Result<bool> {
-        self.record_semantic_progress_stamp_observed(execution_id, None)
-    }
-
-    /// [`Self::record_semantic_progress_stamp`] at the observed time of a
-    /// replayed event; the stamp never moves backwards.
-    pub fn record_semantic_progress_stamp_observed(
-        &self,
-        execution_id: &str,
-        observed_at_ms: Option<i64>,
-    ) -> Result<bool> {
-        self.enqueue_record_semantic_progress_stamp_observed(execution_id, observed_at_ms)?
-            .wait()
     }
 
     pub fn enqueue_record_semantic_progress_stamp_observed(

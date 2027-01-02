@@ -334,7 +334,7 @@ fn promote_next_pending(tx: &Connection, origin_task_id: &str, now: &str) -> Res
 
 /// Record one gap without creating a task, candidate, or execution. Call inside
 /// an immediate transaction so source-key idempotence holds under concurrency.
-pub fn record_origin_gap_in_transaction(
+pub(crate) fn record_origin_gap_in_transaction(
     tx: &rusqlite::Transaction<'_>,
     input: &OriginGapIntake,
 ) -> Result<OriginGapIntakeOutcome> {
@@ -531,7 +531,8 @@ impl WorkDb {
     }
 
     /// Gaps recorded directly on this origin task, newest first.
-    pub fn origin_gaps_for_origin(&self, origin_task_id: &str) -> Result<Vec<OriginGap>> {
+    #[cfg(test)]
+    pub(crate) fn origin_gaps_for_origin(&self, origin_task_id: &str) -> Result<Vec<OriginGap>> {
         self.query_vec(
             &format!("{SELECT} WHERE origin_task_id = ?1 ORDER BY created_at DESC, id DESC"),
             [origin_task_id],
@@ -540,7 +541,8 @@ impl WorkDb {
     }
 
     /// Gaps across one chain, including revisions that recorded against it.
-    pub fn origin_gaps_for_chain(&self, chain_root_id: &str) -> Result<Vec<OriginGap>> {
+    #[cfg(test)]
+    pub(crate) fn origin_gaps_for_chain(&self, chain_root_id: &str) -> Result<Vec<OriginGap>> {
         let conn = self.connect()?;
         origin_gaps_for_chain_in_tx(&conn, chain_root_id)
     }
@@ -548,7 +550,8 @@ impl WorkDb {
     /// Current (open or pending) gaps across a product, grouped by blocker
     /// kind. Answered, dismissed, and closed records stay queryable by origin
     /// but no longer count as blockers.
-    pub fn origin_gap_counts_by_blocker_kind(&self, product_id: &str) -> Result<Vec<OriginGapKindCount>> {
+    #[cfg(test)]
+    pub(crate) fn origin_gap_counts_by_blocker_kind(&self, product_id: &str) -> Result<Vec<OriginGapKindCount>> {
         self.query_vec(
             "SELECT blocker_kind, COUNT(*) FROM origin_gaps
              WHERE product_id = ?1 AND state IN ('open', 'pending')
@@ -567,7 +570,8 @@ impl WorkDb {
     /// records the cancellation, stages the origin board change, and
     /// promotes the next pending owner-decision gap. Terminal gaps are
     /// left unchanged.
-    pub fn retire_origin_gap(&self, gap_id: &str, reason: &str) -> Result<bool> {
+    #[cfg(test)]
+    pub(crate) fn retire_origin_gap(&self, gap_id: &str, reason: &str) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();

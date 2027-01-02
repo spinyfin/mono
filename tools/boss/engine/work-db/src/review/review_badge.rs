@@ -50,7 +50,7 @@ pub struct CurrentHeadReview {
 
 impl CurrentHeadReview {
     /// The state this head shows given whether a review is still due.
-    pub fn state_when(&self, review_due: bool) -> &'static str {
+    pub(crate) fn state_when(&self, review_due: bool) -> &'static str {
         match (self.due_dependent, review_due) {
             (false, _) => self.state,
             (true, true) => AI_REVIEW_STATE_NOT_REVIEWED,
@@ -1054,6 +1054,7 @@ fn verdict_id_at_head_sql(head: &str) -> String {
 /// head, or `None` when the owner has no bound PR, no observed head, or no
 /// verdict for that head. Unlike the card's `ai_review_state`, this keeps a
 /// no-op skip apart from a skip at the review-cycle cap.
+#[cfg(test)]
 pub(crate) fn current_head_gate_outcome(conn: &Connection, owner_id: &str) -> Result<Option<String>> {
     let family = review_family_cte("?1", ReviewKey::Owner);
     let verdict = current_head_verdict_id_sql();

@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(test)]
 sql_table_mapper! {
     const SELECT_PROJECT_PROPERTY_AUDIT from "project_property_audit";
     fn map_project_property_audit -> ProjectPropertyAuditEntry {
@@ -473,7 +474,8 @@ impl WorkDb {
     /// Records design-doc pointer columns and project status transitions;
     /// the schema remains general so future project-property provenance can
     /// ride the same ledger.
-    pub fn list_project_property_audit(&self, project_id: &str) -> Result<Vec<ProjectPropertyAuditEntry>> {
+    #[cfg(test)]
+    pub(crate) fn list_project_property_audit(&self, project_id: &str) -> Result<Vec<ProjectPropertyAuditEntry>> {
         self.query_vec(
             &format!("{SELECT_PROJECT_PROPERTY_AUDIT} WHERE project_id = ?1 ORDER BY changed_at ASC, id ASC"),
             params![project_id],
@@ -944,7 +946,7 @@ impl WorkDb {
 /// Review card with no `review_section` is reported by the client as a
 /// defect. Projection failures are logged and leave the raw row intact,
 /// matching `update_task`.
-pub fn project_for_work_item_updated(conn: &Connection, task: &mut Task, caller: &str) {
+pub(crate) fn project_for_work_item_updated(conn: &Connection, task: &mut Task, caller: &str) {
     let mut doc_pointer_queries = 0u64;
     attach_task_doc_link_state(conn, task, caller, &mut doc_pointer_queries);
     if let Err(err) = attach_task_derived_projections(conn, task, caller) {
@@ -965,7 +967,7 @@ pub fn project_for_work_item_updated(conn: &Connection, task: &mut Task, caller:
 /// Errors are non-fatal: log with `caller` as the message prefix and
 /// leave the field `None` (affordance hidden). The workspace lookup is
 /// always `|_| None`: cube is not consulted on these paths.
-pub fn attach_task_doc_link_state(conn: &Connection, task: &mut Task, caller: &str, queries: &mut u64) {
+pub(crate) fn attach_task_doc_link_state(conn: &Connection, task: &mut Task, caller: &str, queries: &mut u64) {
     match resolve_task_doc_pointer(conn, &task.id, |_| None, queries) {
         Ok(state) => task.doc_link_state = state,
         Err(err) => tracing::warn!(
@@ -979,7 +981,7 @@ pub fn attach_task_doc_link_state(conn: &Connection, task: &mut Task, caller: &s
 /// Attach [`Task::doc_link_state`] for items in `tasks` that have a
 /// per-task doc pointer. The one bulk query avoids resolving the absent
 /// pointer for every card returned by list and work-tree paths.
-pub fn attach_task_doc_link_states(
+pub(crate) fn attach_task_doc_link_states(
     conn: &Connection,
     tasks: &mut [Task],
     caller: &str,
@@ -990,7 +992,7 @@ pub fn attach_task_doc_link_states(
 
 /// Resolve doc-link states for several work-tree collections with one
 /// pointer prefilter query for their shared product.
-pub fn attach_task_doc_link_states_for_groups(
+pub(crate) fn attach_task_doc_link_states_for_groups(
     conn: &Connection,
     groups: &mut [&mut [Task]],
     caller: &str,
@@ -1064,7 +1066,7 @@ fn task_ids_with_doc_pointers(conn: &Connection, product_id: &str) -> Result<Has
 /// [`crate::dispatch_helpers::query_task_runtime`], so N+1 callers
 /// like `get_work_tree`'s `db.doc_pointers` segment can report an accurate
 /// aggregate statement count.
-pub fn resolve_task_doc_pointer(
+pub(crate) fn resolve_task_doc_pointer(
     conn: &Connection,
     task_id: &str,
     lookup_repo_workspace_path: impl FnOnce(&str) -> Option<String>,

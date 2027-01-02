@@ -300,7 +300,7 @@ impl ParkHolder {
 /// of "parked" every upkeep producer's candidate listing should embed;
 /// [`is_parked`] runs exactly this text, so a producer and the dispatch gate
 /// can never disagree.
-pub fn parked_task_sql(alias: &str) -> String {
+pub(crate) fn parked_task_sql(alias: &str) -> String {
     let a = alias;
     // Keep every inner alias distinct from the caller's. A caller named
     // `root` must not turn the parent seek into `root.id = root.parent_task_id`,
@@ -329,7 +329,7 @@ pub fn parked_task_sql(alias: &str) -> String {
 /// finally attempted. The producers that do this are inventoried in the module
 /// documentation; the SQL listings are also registered in
 /// `tests/upkeep_producer_tests.rs`, which a parameterised test iterates.
-pub fn upkeep_eligible_task_sql(alias: &str) -> String {
+pub(crate) fn upkeep_eligible_task_sql(alias: &str) -> String {
     format!("NOT {}", parked_task_sql(alias))
 }
 
@@ -353,12 +353,12 @@ pub fn is_parked(conn: &Connection, work_item_id: &str) -> Result<bool> {
 /// The inverse of [`is_parked`], named for the consumers that gate on it: an
 /// upkeep producer (CI fix, conflict resolution, review scheduling, re-dispatch)
 /// must act only on an item for which this is `true`.
-pub fn upkeep_eligible(conn: &Connection, work_item_id: &str) -> Result<bool> {
+pub(crate) fn upkeep_eligible(conn: &Connection, work_item_id: &str) -> Result<bool> {
     Ok(!is_parked(conn, work_item_id)?)
 }
 
 /// Who keeps `work_item_id` parked, or `None` when it is not parked.
-pub fn parked_holder(conn: &Connection, work_item_id: &str) -> Result<Option<ParkHolder>> {
+pub(crate) fn parked_holder(conn: &Connection, work_item_id: &str) -> Result<Option<ParkHolder>> {
     if work_item_id.starts_with("proj_") {
         return open_parked_project(conn, work_item_id);
     }
@@ -670,7 +670,7 @@ impl WorkDb {
     }
 
     /// See [`upkeep_eligible`].
-    pub fn upkeep_eligible(&self, work_item_id: &str) -> Result<bool> {
+    pub(crate) fn upkeep_eligible(&self, work_item_id: &str) -> Result<bool> {
         let conn = self.connect()?;
         upkeep_eligible(&conn, work_item_id)
     }

@@ -1028,7 +1028,11 @@ struct AllocationRow {
 /// that the gate refuses (e.g. codex/grok on `ConflictResolution`). Used by
 /// allocation, spawn composition, and the events-socket driver lookup so a
 /// pin the gate will refuse never outranks a runnable substitute.
-pub fn driver_clears_dispatch_gate(driver_slug: &str, task_kind: &TaskKind, execution_kind: &ExecutionKind) -> bool {
+pub(crate) fn driver_clears_dispatch_gate(
+    driver_slug: &str,
+    task_kind: &TaskKind,
+    execution_kind: &ExecutionKind,
+) -> bool {
     let registry = boss_engine_driver::DriverRegistry::default();
     match registry.resolver(driver_slug) {
         Some(resolver) => resolver.check_dispatch(task_kind, Some(execution_kind)).is_ok(),
@@ -1070,7 +1074,7 @@ pub(crate) fn driver_has_design_investigation_model(driver_slug: &str) -> bool {
 ///
 /// The single rule allocation, spawn composition and the events-socket driver
 /// lookup all apply, so the three cannot disagree about which pin is live.
-pub fn pin_is_honourable(
+pub(crate) fn pin_is_honourable(
     driver_slug: &str,
     task_kind: Option<&TaskKind>,
     execution_kind: &ExecutionKind,
@@ -1198,7 +1202,12 @@ pub fn resolve_honourable_pin<'a>(
 /// restrictions never turn that failure into an engine-default fallback:
 /// zero means zero. The refusal carries the split that produced it so an
 /// `allocation_failed` decision can persist the 0% exclusions.
-pub fn decide_execution_driver(conn: &Connection, work_item_id: &str, kind: ExecutionKind) -> Result<DriverDecision> {
+#[cfg(test)]
+pub(crate) fn decide_execution_driver(
+    conn: &Connection,
+    work_item_id: &str,
+    kind: ExecutionKind,
+) -> Result<DriverDecision> {
     Ok(decide_execution_driver_for_probe(conn, work_item_id, kind, None)?.decision)
 }
 pub(crate) fn decide_execution_driver_for_probe(

@@ -62,12 +62,6 @@ pub struct RunTurnTimingCapture {
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Unix epoch seconds when turn-timing storage was installed, or `None` if absent.
-    pub fn turn_timing_since(&self) -> Result<Option<i64>> {
-        let conn = self.connect()?;
-        read_metadata_epoch(&conn, TURN_TIMING_SINCE_METADATA_KEY)
-    }
-
     /// Persist a batch of captured turn-timing records for `execution_id`'s
     /// hook-target run row in one immediate write transaction.
     ///

@@ -2435,7 +2435,8 @@ impl WorkDb {
     /// supersedes the prior flaky verdict (a new red push), so a stale
     /// flake tag does not linger past the state it described. Returns the
     /// number of rows cleared (0 when none was active). Idempotent.
-    pub fn clear_ci_flaky_retrigger_signal(&self, work_item_id: &str) -> Result<usize> {
+    #[cfg(test)]
+    pub(crate) fn clear_ci_flaky_retrigger_signal(&self, work_item_id: &str) -> Result<usize> {
         let conn = self.connect()?;
         let now = now_string();
         let rows = conn.execute(

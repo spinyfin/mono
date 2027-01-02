@@ -130,7 +130,8 @@ impl RecordRouteDecisionOutcome {
         self.decision().id
     }
 
-    pub fn was_inserted(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn was_inserted(&self) -> bool {
         matches!(self, Self::Inserted(_))
     }
 }
@@ -293,7 +294,8 @@ impl WorkDb {
     /// Record the launch outcome (e.g. `"started"` or `"failed_before_brief"`)
     /// on one decision row identified by `decision_id`. Returns `true` if the
     /// row existed and was updated.
-    pub fn update_route_decision_launch_outcome(&self, decision_id: i64, launch_outcome: &str) -> Result<bool> {
+    #[cfg(test)]
+    pub(crate) fn update_route_decision_launch_outcome(&self, decision_id: i64, launch_outcome: &str) -> Result<bool> {
         validate_non_empty("launch_outcome", launch_outcome)?;
         let conn = self.connect()?;
         let updated = conn.execute(
@@ -306,7 +308,8 @@ impl WorkDb {
     /// Record the launch outcome on the latest decision for `execution_id`.
     /// Returns the updated decision's `id`, or `None` if no decision exists for
     /// that execution.
-    pub fn update_latest_route_decision_launch_outcome(
+    #[cfg(test)]
+    pub(crate) fn update_latest_route_decision_launch_outcome(
         &self,
         execution_id: &str,
         launch_outcome: &str,
@@ -329,7 +332,8 @@ impl WorkDb {
     }
 
     /// Return the most recent decision for one execution, if any.
-    pub fn latest_route_decision_for_execution(&self, execution_id: &str) -> Result<Option<RouteDecision>> {
+    #[cfg(test)]
+    pub(crate) fn latest_route_decision_for_execution(&self, execution_id: &str) -> Result<Option<RouteDecision>> {
         let conn = self.connect()?;
         latest_for_execution_on(&conn, execution_id)
     }

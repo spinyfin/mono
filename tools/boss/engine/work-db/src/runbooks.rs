@@ -181,7 +181,7 @@ impl WorkDb {
         .transpose()
     }
 
-    pub fn runbook_step_events(&self, run: &str) -> Result<Vec<RunbookStepEvent>> {
+    pub(crate) fn runbook_step_events(&self, run: &str) -> Result<Vec<RunbookStepEvent>> {
         let conn = self.connect()?;
         require_run(&conn, run)?;
         let mut stmt = conn.prepare(
@@ -306,7 +306,8 @@ impl WorkDb {
 
     /// Operator authorization belongs at the RPC boundary. Checkable steps cannot
     /// be marked or unmarked manually, even if they have never passed a check.
-    pub fn mark_unverifiable_step_done(&self, run: &str, step: &str, done: bool) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn mark_unverifiable_step_done(&self, run: &str, step: &str, done: bool) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = require_run(&tx, run)?;
@@ -348,7 +349,8 @@ impl WorkDb {
     }
 
     /// One-click completion for runs containing owner-confirmed uncheckable steps.
-    pub fn complete_owner_confirmed_runbook(&self, run: &str) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn complete_owner_confirmed_runbook(&self, run: &str) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = require_run(&tx, run)?;

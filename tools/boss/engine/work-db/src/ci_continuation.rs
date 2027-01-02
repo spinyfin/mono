@@ -477,13 +477,6 @@ impl WorkDb {
         )?)
     }
 
-    pub fn is_ci_continuation_held(&self, work_item_id: &str) -> Result<bool> {
-        let held = held_sql("?1");
-        Ok(self
-            .connect()?
-            .query_row(&format!("SELECT {held}"), [work_item_id], |r| r.get(0))?)
-    }
-
     /// Whether `revision_id` is a revision whose delivery was accepted into an
     /// open CI continuation and whose runs have all reached a terminal state.
     /// Such a revision is only waiting on CI to pass before its review gate and

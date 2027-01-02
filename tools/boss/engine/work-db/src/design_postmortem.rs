@@ -73,28 +73,6 @@ impl WorkDb {
         }
     }
 
-    /// Most recently created *live* (non-deleted) `design_postmortem` task
-    /// for `project_id`, or `None` if there isn't one.
-    ///
-    /// For callers displaying live history.
-    pub fn last_live_design_postmortem_for_project(&self, project_id: &str) -> Result<Option<Task>> {
-        let conn = self.connect()?;
-        let id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM tasks
-                 WHERE project_id = ?1 AND kind = 'design_postmortem' AND deleted_at IS NULL
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT 1",
-                params![project_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match id {
-            Some(id) => query_task(&conn, &id),
-            None => Ok(None),
-        }
-    }
-
     /// Create the auto-scheduled `design_postmortem` task for a project.
     /// `description` carries the full remit brief (merged-PR list,
     /// instructions) — mirrors how every other `engine_auto` task stamps
