@@ -358,7 +358,12 @@ fn insert_member(conn: &Connection, group_id: &str, ordinal: i64, input: &Create
 /// Fully answered groups stage as `partially_answered` until automatic
 /// submission consumes the answers and terminals the group as `actioned`. Terminal groups
 /// (`actioned`/`dismissed`) are left untouched.
-fn recompute_group_state(conn: &Connection, group_id: &str, dismiss_reason: Option<&str>, actor: &str) -> Result<()> {
+pub(crate) fn recompute_group_state(
+    conn: &Connection,
+    group_id: &str,
+    dismiss_reason: Option<&str>,
+    actor: &str,
+) -> Result<()> {
     let state: String = conn.query_row("SELECT state FROM attention_groups WHERE id = ?1", [group_id], |row| {
         row.get(0)
     })?;
@@ -485,7 +490,9 @@ impl WorkDb {
 
     /// Read candidates without acquiring a database write lock.
     pub fn resolved_question_group_ids(&self) -> Result<Vec<String>> {
-        self.query_vec(
+        let conn = self.connect()?;
+        let enforce_collection = crate::design_questions::cards_enabled(&conn)?;
+        let sql = if enforce_collection {
             "SELECT g.id FROM attention_groups g
              WHERE g.kind = 'question' AND g.state IN ('open', 'partially_answered')
              AND (
@@ -498,10 +505,16 @@ impl WorkDb {
                  )
              )
              AND EXISTS (SELECT 1 FROM attentions a WHERE a.group_id = g.id AND a.answer_state = 'answered')
-             AND NOT EXISTS (SELECT 1 FROM attentions a WHERE a.group_id = g.id AND a.answer_state = 'open')",
-            [],
-            |row| row.get(0),
-        )
+             AND NOT EXISTS (SELECT 1 FROM attentions a WHERE a.group_id = g.id AND a.answer_state = 'open')"
+        } else {
+            "SELECT g.id FROM attention_groups g
+             WHERE g.kind = 'question' AND g.state IN ('open', 'partially_answered')
+             AND EXISTS (SELECT 1 FROM attentions a WHERE a.group_id = g.id AND a.answer_state = 'answered')
+             AND NOT EXISTS (SELECT 1 FROM attentions a WHERE a.group_id = g.id AND a.answer_state = 'open')"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        collect_rows(rows)
     }
 
     /// Recovery may exercise owner authority only when every answer came from the owner.
@@ -700,6 +713,7 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let group = resolve_group(&tx, id).require("attention group", id)?;
         if group.kind == "question"
+            && crate::design_questions::cards_enabled(&tx)?
             && crate::design_questions::collection_required(&tx, &group.id)?
             && !crate::design_questions::collection_ready(&tx, &group.id)?
         {
@@ -1212,7 +1226,9 @@ fn action_question_group(
                 // answer revision against the still-open design PR. Without
                 // that PR, leave the group untouched for recovery instead of
                 // seeding a new design task or chore.
-                if crate::design_questions::collection_required(conn, &group.id)? {
+                if crate::design_questions::cards_enabled(conn)?
+                    && crate::design_questions::collection_required(conn, &group.id)?
+                {
                     return Err(err);
                 }
                 // Fall back to a fresh design task only when the gate refused
@@ -2091,6 +2107,17 @@ impl WorkDb {
                 DISMISSED_GROUP_CANNOT_BE_ACTIONED
             ),
             _ => {}
+        }
+
+        if group.kind == "question"
+            && crate::design_questions::cards_enabled(&tx)?
+            && crate::design_questions::collection_required(&tx, &group.id)?
+            && !crate::design_questions::collection_ready(&tx, &group.id)?
+        {
+            return Err(crate::design_questions::DesignQuestionCollectionInProgressError {
+                group_id: group.id.clone(),
+            }
+            .into());
         }
 
         if skip_unanswered {

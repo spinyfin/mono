@@ -20,6 +20,40 @@ use std::collections::HashSet;
 
 const SOURCE_KIND_DESIGN_DOC: &str = "design_doc";
 
+/// Returned by `action_attention_group_with_attribution` when a
+/// proposal-backed design-question group is still collecting questions from
+/// its submitting execution. Callers that auto-action on answer treat this as
+/// a normal stored answer rather than a failure.
+#[derive(Debug, Clone)]
+pub struct DesignQuestionCollectionInProgressError {
+    pub group_id: String,
+}
+
+impl std::fmt::Display for DesignQuestionCollectionInProgressError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "attention group {} is still collecting design questions; wait for the design worker to finish",
+            self.group_id
+        )
+    }
+}
+
+impl std::error::Error for DesignQuestionCollectionInProgressError {}
+
+pub(crate) fn cards_enabled(conn: &Connection) -> Result<bool> {
+    crate::placement_switch::enabled(conn, crate::flags::DESIGN_QUESTION_CARDS.name)
+}
+
+fn explicit_design_doc_path(project: &boss_protocol::Project) -> Option<String> {
+    project
+        .design_doc_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+}
+
 /// Walk a design or a revision chain to its design task. Returns `None` for
 /// every other work kind.
 pub(crate) fn design_chain_root_task_id(tx: &Connection, task_id: &str) -> Result<Option<String>> {
@@ -131,17 +165,10 @@ pub(crate) fn filter_settled_design_inputs(
         let mut settled = false;
         for group_id in design_group_ids_for_input(tx, &input)? {
             for member in crate::attentions::members_in_tx(tx, &group_id)? {
-                if member.answer_state == "open" {
+                if matches!(member.answer_state.as_str(), "open" | "withdrawn") {
                     continue;
                 }
-                let member_key = crate::attentions::content_key(
-                    "question",
-                    member.question_type.as_deref(),
-                    member.prompt_text.as_deref(),
-                    member.source_anchor.as_deref(),
-                    None,
-                );
-                if member_key == key {
+                if member_key(&member) == key {
                     settled = true;
                     break;
                 }
@@ -157,36 +184,44 @@ pub(crate) fn filter_settled_design_inputs(
     Ok(kept)
 }
 
-fn existing_member_id(tx: &Connection, group_id: &str, key: &str) -> Result<Option<String>> {
+fn existing_member(tx: &Connection, group_id: &str, key: &str) -> Result<Option<boss_protocol::Attention>> {
     for member in crate::attentions::members_in_tx(tx, group_id)? {
-        let member_key = crate::attentions::content_key(
-            "question",
-            member.question_type.as_deref(),
-            member.prompt_text.as_deref(),
-            member.source_anchor.as_deref(),
-            None,
-        );
-        if member_key == key {
-            return Ok(Some(member.id));
+        if member_key(&member) == key {
+            return Ok(Some(member));
         }
     }
     Ok(None)
 }
 
-fn stamp_source_proposal_if_missing(
+fn stamp_source_proposal_and_reopen_if_withdrawn(
     tx: &Connection,
     group_id: &str,
     key: &str,
     proposal_id: &str,
-) -> Result<Option<String>> {
-    let Some(id) = existing_member_id(tx, group_id, key)? else {
+) -> Result<Option<(String, bool)>> {
+    let Some(existing) = existing_member(tx, group_id, key)? else {
         return Ok(None);
     };
-    tx.execute(
-        "UPDATE attentions SET source_proposal_id = COALESCE(source_proposal_id, ?2) WHERE id = ?1",
-        params![id, proposal_id],
-    )?;
-    Ok(Some(id))
+    let reopened = existing.answer_state == "withdrawn";
+    if reopened {
+        tx.execute(
+            "UPDATE attentions
+             SET answer_state = 'open',
+                 answer = NULL,
+                 answered_at = NULL,
+                 answer_actor = ?3,
+                 source_proposal_id = ?2
+             WHERE id = ?1",
+            params![existing.id, proposal_id, boss_protocol::LAST_STATUS_ACTOR_ENGINE],
+        )?;
+        crate::attentions::recompute_group_state(tx, group_id, None, boss_protocol::LAST_STATUS_ACTOR_ENGINE)?;
+    } else {
+        tx.execute(
+            "UPDATE attentions SET source_proposal_id = COALESCE(source_proposal_id, ?2) WHERE id = ?1",
+            params![existing.id, proposal_id],
+        )?;
+    }
+    Ok(Some((existing.id, reopened)))
 }
 
 fn note_proposal_group_in_tx(tx: &Connection, group_id: &str, execution_id: &str, added_member: bool) -> Result<()> {
@@ -272,15 +307,25 @@ pub(crate) fn apply_design_question(
     let Some((group, created)) = crate::attentions::reconcile_attentions_in_tx(tx, vec![input])? else {
         return Ok(ApplyDecision::Applied(ApplyOutcome::default()));
     };
-    let attention_id = if let Some(created) = created.first() {
-        created.id.clone()
+    if let Some(explicit_path) = explicit_design_doc_path(&project) {
+        tx.execute(
+            "UPDATE attention_groups SET source_doc_path = ?2 WHERE id = ?1 AND source_doc_path IS NOT ?2",
+            params![group.id, explicit_path],
+        )?;
+    }
+    let (attention_id, added_or_reopened) = if let Some(created) = created.first() {
+        (created.id.clone(), true)
+    } else if let Some((id, reopened)) =
+        stamp_source_proposal_and_reopen_if_withdrawn(tx, &group.id, &key, proposal_id)?
+    {
+        (id, reopened)
     } else {
-        stamp_source_proposal_if_missing(tx, &group.id, &key, proposal_id)?.unwrap_or_default()
+        (String::new(), false)
     };
     if attention_id.is_empty() {
         return Ok(ApplyDecision::Applied(ApplyOutcome::default()));
     }
-    note_proposal_group_in_tx(tx, &group.id, execution_id, !created.is_empty())?;
+    note_proposal_group_in_tx(tx, &group.id, execution_id, added_or_reopened)?;
     Ok(ApplyDecision::Applied(ApplyOutcome {
         applied_ref: Some(attention_id),
         ..Default::default()
@@ -310,7 +355,7 @@ fn open_proposal_keys_in_execution(tx: &Connection, execution_id: &str) -> Resul
     Ok(any.then_some(keys))
 }
 
-fn json_member_key(member: &boss_protocol::Attention) -> String {
+fn member_key(member: &boss_protocol::Attention) -> String {
     crate::attentions::content_key(
         "question",
         member.question_type.as_deref(),
@@ -321,10 +366,16 @@ fn json_member_key(member: &boss_protocol::Attention) -> String {
 }
 
 impl WorkDb {
+    /// Whether `design_question_cards` is enabled in work-db metadata.
+    pub fn design_question_cards_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        cards_enabled(&conn)
+    }
+
     /// Withdraw open questions using only positive evidence from this
     /// execution: a successfully read JSON manifest and/or a nonempty
     /// proposal snapshot. Missing/failed reads pass `None` and leave every
-    /// member untouched.
+    /// member untouched. Disabled when `design_question_cards` is off.
     pub fn withdraw_dropped_design_questions(
         &self,
         task_id: &str,
@@ -333,6 +384,10 @@ impl WorkDb {
     ) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !cards_enabled(&tx)? {
+            tx.commit()?;
+            return Ok(());
+        }
         let Some(task) = query_task(&tx, task_id)? else {
             return Ok(());
         };
@@ -367,7 +422,7 @@ impl WorkDb {
             if member.answer_state != "open" {
                 continue;
             }
-            let key = json_member_key(&member);
+            let key = member_key(&member);
             let drop = if member.source_proposal_id.is_some() {
                 proposal_keys.as_ref().is_some_and(|keys| !keys.contains(&key))
             } else {
@@ -389,7 +444,9 @@ impl WorkDb {
     }
 
     /// Mark the collection boundary for groups whose latest proposal came
-    /// from `execution_id`. The caller supplies the open design PR.
+    /// from `execution_id`. The caller supplies the open design PR. Also
+    /// refreshes `source_doc_path` from the project's current pointer when
+    /// one is set (it may have been set after the first proposal).
     pub fn complete_design_question_collection(&self, task_id: &str, execution_id: &str, pr_url: &str) -> Result<bool> {
         if pr_url.trim().is_empty() {
             return Ok(false);
@@ -399,9 +456,14 @@ impl WorkDb {
         let Some(source_task_id) = design_chain_root_task_id(&tx, task_id)? else {
             return Ok(false);
         };
+        let explicit_doc_path = query_task(&tx, task_id)?
+            .and_then(|task| task.project_id)
+            .and_then(|project_id| query_project(&tx, &project_id).ok().flatten())
+            .and_then(|project| explicit_design_doc_path(&project));
         let changed = tx.execute(
             "UPDATE attention_groups
-             SET collection_complete_at = ?3
+             SET collection_complete_at = ?3,
+                 source_doc_path = COALESCE(?5, source_doc_path)
              WHERE kind = 'question'
                AND source_kind = ?1
                AND source_task_id = ?2
@@ -409,7 +471,13 @@ impl WorkDb {
                AND collection_execution_id = ?4
                AND collection_complete_at IS NULL
                AND state IN ('open', 'partially_answered')",
-            params![SOURCE_KIND_DESIGN_DOC, source_task_id, now_string(), execution_id],
+            params![
+                SOURCE_KIND_DESIGN_DOC,
+                source_task_id,
+                now_string(),
+                execution_id,
+                explicit_doc_path
+            ],
         )?;
         tx.commit()?;
         Ok(changed > 0)
@@ -429,7 +497,7 @@ impl WorkDb {
         if design_chain_root_task_id(&conn, task_id)?.is_none() {
             return Ok(false);
         }
-        crate::placement_switch::enabled(&conn, crate::flags::DESIGN_QUESTION_CARDS.name)
+        cards_enabled(&conn)
     }
 
     /// Stable design root for a task, exposed for completion callers.
@@ -637,6 +705,10 @@ mod tests {
         let (_dir, db) = open_db();
         let (design, execution_id) = fixture(&db);
         submit(&db, &design, &execution_id, "a", yes_no("rollout", "Use a flag?"));
+        assert_eq!(
+            group(&db, &design).source_doc_path.as_deref(),
+            Some("docs/designs/design-questions.md")
+        );
         let project_id = design.project_id.clone().unwrap();
         db.set_project_design_doc(boss_protocol::SetProjectDesignDocInput {
             project_id,
@@ -647,7 +719,12 @@ mod tests {
         submit(&db, &design, &execution_id, "b", yes_no("storage", "Split the table?"));
         let members = members(&db, &design);
         assert_eq!(members.len(), 2);
-        assert_eq!(group(&db, &design).source_task_id.as_deref(), Some(design.id.as_str()));
+        let updated_group = group(&db, &design);
+        assert_eq!(updated_group.source_task_id.as_deref(), Some(design.id.as_str()));
+        assert_eq!(
+            updated_group.source_doc_path.as_deref(),
+            Some("docs/designs/new-home.md")
+        );
         let first = members
             .iter()
             .find(|member| member.prompt_text.as_deref() == Some("Use a flag?"))
@@ -662,6 +739,82 @@ mod tests {
             .answer_attention(&second.id, Some("no".into()), false, false)
             .unwrap();
         assert_eq!(group.state, "partially_answered");
+    }
+
+    #[test]
+    fn initially_unset_pointer_is_refreshed_before_revision_brief() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let project = db
+            .create_project(
+                CreateProjectInput::builder()
+                    .product_id(&product.id)
+                    .name("Unset pointer")
+                    .build(),
+            )
+            .unwrap();
+        let design = db
+            .list_tasks(&product.id, Some(&project.id), None, false)
+            .unwrap()
+            .into_iter()
+            .find(|task| task.kind == TaskKind::Design)
+            .unwrap();
+        db.update_work_item(
+            &design.id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(PR_URL.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&design.id)
+                    .kind(ExecutionKind::ProjectDesign)
+                    .status(ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+
+        submit(
+            &db,
+            &design,
+            &execution.id,
+            "early",
+            yes_no("rollout", "Ship behind a flag?"),
+        );
+        let member = members(&db, &design).into_iter().next().unwrap();
+        db.answer_attention(&member.id, Some("yes".into()), false, false)
+            .unwrap();
+
+        let real_path = "docs/designs/custom/final-location.md";
+        db.set_project_design_doc(boss_protocol::SetProjectDesignDocInput {
+            project_id: project.id.clone(),
+            design_doc_path: Some(real_path.into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert!(
+            db.complete_design_question_collection(&design.id, &execution.id, PR_URL)
+                .unwrap()
+        );
+        assert_eq!(group(&db, &design).source_doc_path.as_deref(), Some(real_path));
+
+        let checker = FakePrStateChecker::always(PrOpenState::Open);
+        let outcomes = db.submit_resolved_question_groups(&checker).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        let produced = outcomes.into_iter().next().unwrap().unwrap();
+        let revision = query_task(&db.connect().unwrap(), &produced.produced_work_item_ids[0])
+            .unwrap()
+            .unwrap();
+        assert!(
+            revision.description.contains(real_path),
+            "revision brief must cite the current design doc path, got:\n{}",
+            revision.description
+        );
     }
 
     #[test]
@@ -935,5 +1088,327 @@ mod tests {
                 .unwrap()
         );
         assert!(!db.design_question_revision_scan_allowed(&design.id).unwrap());
+    }
+
+    #[test]
+    fn direct_action_and_reset_candidate_are_refused_during_collection() {
+        let (_dir, db) = open_db();
+        let (design, execution_id) = fixture(&db);
+        submit(&db, &design, &execution_id, "a", yes_no("rollout", "Use a flag?"));
+        submit(&db, &design, &execution_id, "b", yes_no("storage", "Split the table?"));
+        let all = members(&db, &design);
+        let first = all
+            .iter()
+            .find(|m| m.prompt_text.as_deref() == Some("Use a flag?"))
+            .unwrap();
+        let second = all
+            .iter()
+            .find(|m| m.prompt_text.as_deref() == Some("Split the table?"))
+            .unwrap();
+        db.answer_attention(&first.id, Some("yes".into()), false, false)
+            .unwrap();
+        let g = group(&db, &design);
+        let checker = FakePrStateChecker::always(PrOpenState::Open);
+        let attr = WriteAttribution {
+            actor: boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+            provenance: None,
+        };
+
+        // Direct action with skip_unanswered during collection must fail without
+        // skipping the open member or creating a revision.
+        let err = db
+            .action_attention_group_with_attribution(&g.id, true, &Default::default(), &checker, attr)
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<DesignQuestionCollectionInProgressError>().is_some(),
+            "unexpected error: {err:#}"
+        );
+        let second_after = members(&db, &design).into_iter().find(|m| m.id == second.id).unwrap();
+        assert_eq!(second_after.answer_state, "open");
+        assert!(
+            db.list_tasks(&design.product_id, design.project_id.as_deref(), None, false)
+                .unwrap()
+                .iter()
+                .all(|task| task.kind != TaskKind::Revision)
+        );
+
+        // Answer second and mark collection complete, so recovery selects the group.
+        db.answer_attention(&second.id, Some("no".into()), false, false)
+            .unwrap();
+        assert!(
+            db.complete_design_question_collection(&design.id, &execution_id, PR_URL)
+                .unwrap()
+        );
+        let candidates = db.resolved_question_group_ids().unwrap();
+        assert_eq!(candidates, vec![g.id.clone()]);
+
+        // A new proposal arrives before recovery actions the candidate, resetting the boundary.
+        submit(&db, &design, &execution_id, "c", yes_no("api", "Version the endpoint?"));
+        let err = db
+            .action_attention_group_with_attribution(&candidates[0], false, &Default::default(), &checker, attr)
+            .unwrap_err();
+        assert!(err.downcast_ref::<DesignQuestionCollectionInProgressError>().is_some());
+        assert!(
+            db.list_tasks(&design.product_id, design.project_id.as_deref(), None, false)
+                .unwrap()
+                .iter()
+                .all(|task| task.kind != TaskKind::Revision)
+        );
+
+        // After answering the third and completing collection again, exactly one revision is produced.
+        let third = members(&db, &design)
+            .into_iter()
+            .find(|m| m.prompt_text.as_deref() == Some("Version the endpoint?"))
+            .unwrap();
+        db.answer_attention(&third.id, Some("yes".into()), false, false)
+            .unwrap();
+        assert!(
+            db.complete_design_question_collection(&design.id, &execution_id, PR_URL)
+                .unwrap()
+        );
+        let outcomes = db.submit_resolved_question_groups(&checker).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(
+            db.list_tasks(&design.product_id, design.project_id.as_deref(), None, false)
+                .unwrap()
+                .into_iter()
+                .filter(|task| task.kind == TaskKind::Revision)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn flag_off_disables_withdrawal_and_restores_recovery_and_fallback() {
+        let (_dir, db) = open_db();
+        let (design, execution_id) = fixture(&db);
+        crate::placement_switch::set(&db, crate::flags::DESIGN_QUESTION_CARDS.name, false).unwrap();
+
+        // Withdrawal is disabled when the flag is off.
+        let project_id = design.project_id.clone().unwrap();
+        let doc_path = db.get_project(&project_id).unwrap().design_doc_path.unwrap();
+        let json_input = |prompt: &str| {
+            CreateAttentionInput::builder()
+                .kind("question")
+                .association_project_id(&project_id)
+                .source_kind("design_doc")
+                .source_task_id(&design.id)
+                .source_doc_path(&doc_path)
+                .question_type("yes_no")
+                .prompt_text(prompt)
+                .source_anchor("rollout")
+                .build()
+        };
+        db.reconcile_attentions(vec![json_input("Keep me?"), json_input("Would be dropped?")])
+            .unwrap();
+        db.withdraw_dropped_design_questions(&design.id, &execution_id, Some(&[json_input("Keep me?")]))
+            .unwrap();
+        assert!(members(&db, &design).iter().all(|m| m.answer_state == "open"));
+
+        // Collection-boundary gates are skipped and design-task fallback is allowed when flag is off.
+        submit(&db, &design, &execution_id, "p", yes_no("api", "Version the endpoint?"));
+        for m in members(&db, &design) {
+            db.answer_attention(&m.id, Some("yes".into()), false, false).unwrap();
+        }
+        let g = group(&db, &design);
+        assert_eq!(db.resolved_question_group_ids().unwrap(), vec![g.id.clone()]);
+        let closed_checker = FakePrStateChecker::always(PrOpenState::ClosedUnmerged);
+        let outcomes = db.submit_resolved_question_groups(&closed_checker).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        let produced = outcomes.into_iter().next().unwrap().unwrap();
+        assert_eq!(produced.produced_work_item_ids.len(), 1);
+        let created_task = query_task(&db.connect().unwrap(), &produced.produced_work_item_ids[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(created_task.kind, TaskKind::Design);
+    }
+
+    #[test]
+    fn revision_proposal_snapshot_withdraws_omitted_and_reopening_restores_it() {
+        let (_dir, db) = open_db();
+        let (design, execution_id) = fixture(&db);
+        submit(&db, &design, &execution_id, "keep", yes_no("rollout", "Keep question?"));
+        submit(&db, &design, &execution_id, "drop", yes_no("storage", "Drop question?"));
+        let checker = FakePrStateChecker::always(PrOpenState::Open);
+        let revision = db
+            .create_revision(
+                boss_protocol::CreateRevisionInput::builder()
+                    .parent_task_id(&design.id)
+                    .description("revise")
+                    .build(),
+                &checker,
+            )
+            .unwrap();
+        let rev_exec = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&revision.id)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+
+        // Revision repeats "Keep question?" and proposes a new one, omitting "Drop question?".
+        submit(
+            &db,
+            &revision,
+            &rev_exec.id,
+            "keep-2",
+            yes_no("rollout", "Keep question?"),
+        );
+        submit(&db, &revision, &rev_exec.id, "new-q", yes_no("api", "New question?"));
+        db.withdraw_dropped_design_questions(&revision.id, &rev_exec.id, None)
+            .unwrap();
+        let after = members(&db, &design);
+        assert_eq!(
+            after
+                .iter()
+                .find(|m| m.prompt_text.as_deref() == Some("Keep question?"))
+                .unwrap()
+                .answer_state,
+            "open"
+        );
+        assert_eq!(
+            after
+                .iter()
+                .find(|m| m.prompt_text.as_deref() == Some("New question?"))
+                .unwrap()
+                .answer_state,
+            "open"
+        );
+        assert_eq!(
+            after
+                .iter()
+                .find(|m| m.prompt_text.as_deref() == Some("Drop question?"))
+                .unwrap()
+                .answer_state,
+            "withdrawn"
+        );
+
+        // Re-proposing the withdrawn question reopens it instead of dropping it as settled.
+        let rev_exec_2 = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&revision.id)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        let re_proposal = submit(
+            &db,
+            &revision,
+            &rev_exec_2.id,
+            "re-ask",
+            yes_no("storage", "Drop question?"),
+        );
+        assert_eq!(re_proposal.state, ProposalState::Applied);
+        assert!(re_proposal.applied_ref.is_some());
+        let reopened = members(&db, &design)
+            .into_iter()
+            .find(|m| m.prompt_text.as_deref() == Some("Drop question?"))
+            .unwrap();
+        assert_eq!(reopened.answer_state, "open");
+    }
+
+    #[test]
+    fn recovery_requires_open_pr_and_preserves_answers_otherwise() {
+        for (label, pr_url, pr_state) in [
+            ("closed", Some(PR_URL), PrOpenState::ClosedUnmerged),
+            ("merged", Some(PR_URL), PrOpenState::Merged),
+            ("missing_url", None, PrOpenState::Open),
+        ] {
+            let (_dir, db) = open_db();
+            let (design, execution_id) = fixture(&db);
+            if pr_url.is_none() {
+                db.connect()
+                    .unwrap()
+                    .execute("UPDATE tasks SET pr_url = NULL WHERE id = ?1", [&design.id])
+                    .unwrap();
+            }
+            submit(
+                &db,
+                &design,
+                &execution_id,
+                "q",
+                yes_no("rollout", "Ship behind a flag?"),
+            );
+            let member = members(&db, &design).into_iter().next().unwrap();
+            db.answer_attention(&member.id, Some("yes".into()), false, false)
+                .unwrap();
+            assert!(
+                db.complete_design_question_collection(&design.id, &execution_id, PR_URL)
+                    .unwrap()
+            );
+            let checker = FakePrStateChecker::always(pr_state);
+            let outcomes = db.submit_resolved_question_groups(&checker).unwrap();
+            assert_eq!(outcomes.len(), 1, "{label}");
+            assert!(outcomes[0].is_err(), "{label}: non-open PR must not action");
+            assert_eq!(
+                db.list_tasks(&design.product_id, design.project_id.as_deref(), None, false)
+                    .unwrap()
+                    .len(),
+                1,
+                "{label}: no fallback design task or revision may be created"
+            );
+            assert_eq!(members(&db, &design)[0].answer_state, "answered", "{label}");
+        }
+    }
+
+    #[test]
+    fn recovery_proceeds_when_submitting_execution_is_terminal_without_boundary() {
+        let (_dir, db) = open_db();
+        let (design, execution_id) = fixture(&db);
+        submit(
+            &db,
+            &design,
+            &execution_id,
+            "q",
+            yes_no("rollout", "Ship behind a flag?"),
+        );
+        let member = members(&db, &design).into_iter().next().unwrap();
+        db.answer_attention(&member.id, Some("yes".into()), false, false)
+            .unwrap();
+        let checker = FakePrStateChecker::always(PrOpenState::Open);
+        assert!(db.submit_resolved_question_groups(&checker).unwrap().is_empty());
+
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+                [&execution_id],
+            )
+            .unwrap();
+        let outcomes = db.submit_resolved_question_groups(&checker).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].is_ok());
+    }
+
+    #[test]
+    fn group_dismissal_waits_for_collection_boundary() {
+        let (_dir, db) = open_db();
+        let (design, execution_id) = fixture(&db);
+        submit(
+            &db,
+            &design,
+            &execution_id,
+            "q",
+            yes_no("rollout", "Ship behind a flag?"),
+        );
+        let g = group(&db, &design);
+        let attr = WriteAttribution {
+            actor: boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+            provenance: None,
+        };
+        assert!(db.dismiss_attention_with_attribution(&g.id, None, attr).is_err());
+        assert_ne!(db.get_attention_group(&g.id).unwrap().state, "dismissed");
+
+        assert!(
+            db.complete_design_question_collection(&design.id, &execution_id, PR_URL)
+                .unwrap()
+        );
+        let dismissed = db.dismiss_attention_with_attribution(&g.id, None, attr).unwrap();
+        assert_eq!(dismissed.state, "dismissed");
     }
 }

@@ -182,6 +182,81 @@ pub async fn reconcile_design_doc_questions(
     )
 }
 
+#[derive(Debug)]
+enum ManifestFetch {
+    Found {
+        raw: String,
+        branch: String,
+        /// True only when the content came from the authoritative branch for
+        /// this PR state (head for open, base for merged) with no prior read
+        /// errors. Fallback reads remain additive and cannot withdraw open
+        /// questions.
+        authoritative: bool,
+    },
+    Absent,
+    Failed,
+}
+
+async fn fetch_manifest_from_branches<F, Fut>(
+    task_id: &str,
+    manifest_path: &str,
+    head_ref_name: Option<&str>,
+    base_ref_name: Option<&str>,
+    merged: bool,
+    mut fetch: F,
+) -> ManifestFetch
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<String>>>,
+{
+    // Prefer the head branch while the PR is open (the doc lives there);
+    // prefer the base branch once merged (the head may be deleted). Try both
+    // so a fast create-and-merge still resolves, but only the primary branch
+    // without prior errors can authorize withdrawals.
+    let (primary, secondary) = if merged {
+        (base_ref_name, head_ref_name)
+    } else {
+        (head_ref_name, base_ref_name)
+    };
+    let primary = primary.map(str::trim).filter(|b| !b.is_empty());
+    let mut branches: Vec<String> = Vec::new();
+    for b in [primary, secondary.map(str::trim)].into_iter().flatten() {
+        if !b.is_empty() && !branches.iter().any(|existing| existing == b) {
+            branches.push(b.to_owned());
+        }
+    }
+
+    let mut saw_error = false;
+    for branch in branches {
+        match fetch(branch.clone()).await {
+            Ok(Some(raw)) => {
+                let authoritative = !saw_error && primary == Some(branch.as_str());
+                return ManifestFetch::Found {
+                    raw,
+                    branch,
+                    authoritative,
+                };
+            }
+            Ok(None) => {}
+            Err(err) => {
+                saw_error = true;
+                tracing::warn!(
+                    task_id,
+                    manifest_path,
+                    branch,
+                    ?err,
+                    "attentions detector: failed to fetch question manifest"
+                );
+            }
+        }
+    }
+    if saw_error {
+        ManifestFetch::Failed
+    } else {
+        ManifestFetch::Absent
+    }
+}
+
 async fn load_design_question_manifest(
     task_id: &str,
     source_task_id: &str,
@@ -208,48 +283,28 @@ async fn load_design_question_manifest(
         return ManifestLoad::Failed;
     };
 
-    // Prefer the head branch while the PR is open (the doc lives there);
-    // prefer the base branch once merged (the head may be deleted). Try both
-    // so a fast create-and-merge still resolves.
-    let mut branches: Vec<String> = Vec::new();
-    let (primary, secondary) = if merged {
-        (scan.base_ref_name.clone(), scan.head_ref_name.clone())
-    } else {
-        (scan.head_ref_name.clone(), scan.base_ref_name.clone())
-    };
-    for b in [primary, secondary].into_iter().flatten() {
-        if !b.is_empty() && !branches.contains(&b) {
-            branches.push(b);
-        }
-    }
-
-    let mut found: Option<(String, String)> = None;
-    let mut saw_error = false;
-    for branch in &branches {
-        match boss_github::contents::fetch_repo_file(&owner, &repo, &manifest_path, branch).await {
-            Ok(Some(content)) => {
-                found = Some((content, branch.clone()));
-                break;
-            }
-            Ok(None) => {}
-            Err(err) => {
-                saw_error = true;
-                tracing::warn!(
-                    task_id,
-                    manifest_path,
-                    branch,
-                    ?err,
-                    "attentions detector: failed to fetch question manifest"
-                );
-            }
-        }
-    }
-    let Some((raw, branch)) = found else {
-        return if saw_error {
-            ManifestLoad::Failed
-        } else {
-            ManifestLoad::Absent
-        };
+    let (raw, branch, authoritative) = match fetch_manifest_from_branches(
+        task_id,
+        &manifest_path,
+        scan.head_ref_name.as_deref(),
+        scan.base_ref_name.as_deref(),
+        merged,
+        |branch| {
+            let owner = owner.clone();
+            let repo = repo.clone();
+            let manifest_path = manifest_path.clone();
+            async move { boss_github::contents::fetch_repo_file(&owner, &repo, &manifest_path, &branch).await }
+        },
+    )
+    .await
+    {
+        ManifestFetch::Found {
+            raw,
+            branch,
+            authoritative,
+        } => (raw, branch, authoritative),
+        ManifestFetch::Absent => return ManifestLoad::Absent,
+        ManifestFetch::Failed => return ManifestLoad::Failed,
     };
 
     let entries = match parse_question_manifest(&raw) {
@@ -266,7 +321,7 @@ async fn load_design_question_manifest(
     };
 
     let repo_remote_url = format!("https://github.com/{owner}/{repo}");
-    let mut complete = true;
+    let mut complete = authoritative;
     let inputs: Vec<CreateAttentionInput> = entries
         .iter()
         .filter_map(|entry| {
@@ -633,5 +688,89 @@ mod tests {
             rationale: None,
         };
         assert!(build_followup_input(&nameless, "T1", "E1").is_none());
+    }
+
+    #[tokio::test]
+    async fn base_fallback_after_failed_or_absent_head_cannot_withdraw_questions() {
+        let manifest_on_base = r#"[{"question_type":"yes_no","prompt":"Old base question?","anchor":"old"}]"#;
+        let head_manifest = r#"[{"question_type":"yes_no","prompt":"Head-only question?","anchor":"new"}]"#;
+
+        // Head errors, base has an older manifest -> additive only (authoritative = false).
+        let fetched = fetch_manifest_from_branches(
+            "t1",
+            "docs/designs/foo.attentions.json",
+            Some("feat"),
+            Some("main"),
+            false,
+            |branch| async move {
+                if branch == "feat" {
+                    anyhow::bail!("transient github error")
+                } else {
+                    Ok(Some(manifest_on_base.to_owned()))
+                }
+            },
+        )
+        .await;
+        match fetched {
+            ManifestFetch::Found {
+                branch, authoritative, ..
+            } => {
+                assert_eq!(branch, "main");
+                assert!(!authoritative, "base fallback after head error must not withdraw");
+            }
+            other => panic!("expected fallback Found, got {other:?}"),
+        }
+
+        // Head file absent, base has an older manifest -> additive only (authoritative = false).
+        let fetched = fetch_manifest_from_branches(
+            "t1",
+            "docs/designs/foo.attentions.json",
+            Some("feat"),
+            Some("main"),
+            false,
+            |branch| async move {
+                if branch == "feat" {
+                    Ok(None)
+                } else {
+                    Ok(Some(manifest_on_base.to_owned()))
+                }
+            },
+        )
+        .await;
+        match fetched {
+            ManifestFetch::Found {
+                branch, authoritative, ..
+            } => {
+                assert_eq!(branch, "main");
+                assert!(!authoritative, "base fallback after absent head must not withdraw");
+            }
+            other => panic!("expected fallback Found, got {other:?}"),
+        }
+
+        // Head manifest present with no error -> authoritative = true.
+        let fetched = fetch_manifest_from_branches(
+            "t1",
+            "docs/designs/foo.attentions.json",
+            Some("feat"),
+            Some("main"),
+            false,
+            |branch| async move {
+                if branch == "feat" {
+                    Ok(Some(head_manifest.to_owned()))
+                } else {
+                    Ok(Some(manifest_on_base.to_owned()))
+                }
+            },
+        )
+        .await;
+        match fetched {
+            ManifestFetch::Found {
+                branch, authoritative, ..
+            } => {
+                assert_eq!(branch, "feat");
+                assert!(authoritative);
+            }
+            other => panic!("expected authoritative Found, got {other:?}"),
+        }
     }
 }

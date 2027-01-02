@@ -61,6 +61,11 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// against the original ask rather than earlier drafts.
     #[builder(default = true)]
     project_plan_unrequested_scope_review: bool,
+    /// The `design_question_cards` kill switch: when true, emit the
+    /// `propose design-question` instruction (and the resend reminder on design
+    /// revisions); when false, emit the legacy `.attentions.json` instruction.
+    #[builder(default = true)]
+    design_question_cards: bool,
     /// The `project_plan_correction` kill switch: tell follow-ups that change
     /// an approved plan's breakdown to submit the updated plan.
     #[builder(default)]
@@ -237,6 +242,7 @@ fn compose_execution_prompt_body(
         main_red_resume,
         revision_parent_is_design,
         project_plan_unrequested_scope_review,
+        design_question_cards,
         project_plan_correction,
         execution,
         work_item,
@@ -433,6 +439,7 @@ fn compose_execution_prompt_body(
                     parent_project,
                     design_guidance,
                     project_plan_unrequested_scope_review,
+                    design_question_cards,
                 ));
                 prompt.push_str(design::PROJECT_PLAN_VALUE_REQUIREMENTS);
             }
@@ -452,6 +459,7 @@ fn compose_execution_prompt_body(
                     .main_red_resume(main_red_resume)
                     .revision_parent_is_design(revision_parent_is_design)
                     .project_plan_unrequested_scope_review(project_plan_unrequested_scope_review)
+                    .design_question_cards(design_question_cards)
                     .project_plan_correction(project_plan_correction)
                     .recovered_work(bookmark_recovery.is_some_and(|(_, has_work)| *has_work))
                     .maybe_bazel_workspace(bazel_workspace)
@@ -1298,6 +1306,8 @@ struct RevisionDirectiveOpts<'a> {
     revision_parent_is_design: bool,
     #[builder(default = true)]
     project_plan_unrequested_scope_review: bool,
+    #[builder(default = true)]
+    design_question_cards: bool,
     /// The `project_plan_correction` kill switch: tell non-design revisions
     /// that change an approved plan's breakdown to submit the updated plan.
     #[builder(default)]
@@ -1330,6 +1340,7 @@ fn compose_revision_directive(
         main_red_resume,
         revision_parent_is_design,
         project_plan_unrequested_scope_review,
+        design_question_cards,
         project_plan_correction,
         recovered_work,
         bazel_workspace,
@@ -1376,6 +1387,9 @@ fn compose_revision_directive(
             out.push_str(design::PROJECT_PLAN_SCOPE_REQUIREMENTS);
         }
         out.push_str(&design::project_plan_revision_unchanged_entries());
+        if design_question_cards {
+            out.push_str(&design::design_revision_questions_block());
+        }
     } else if project_plan_correction {
         out.push_str(&design::project_plan_correction_followup_block());
     }

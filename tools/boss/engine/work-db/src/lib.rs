@@ -844,6 +844,7 @@ mod description_checklist;
 mod description_guard;
 mod design_postmortem;
 mod design_questions;
+pub use design_questions::DesignQuestionCollectionInProgressError;
 mod dispatch;
 mod doc_only_doc_link;
 mod done_history;

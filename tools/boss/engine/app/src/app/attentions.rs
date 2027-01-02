@@ -447,10 +447,15 @@ pub(super) async fn handle_answer_attention(ctx: Dispatch, req: rpc::AnswerAtten
                             return;
                         }
                         Err(err) => {
-                            tracing::warn!(
-                                group_id = %group.id,
-                                "auto-action of fully-resolved attention group failed: {err}"
-                            );
+                            if err
+                                .downcast_ref::<boss_work_db::DesignQuestionCollectionInProgressError>()
+                                .is_none()
+                            {
+                                tracing::warn!(
+                                    group_id = %group.id,
+                                    "auto-action of fully-resolved attention group failed: {err}"
+                                );
+                            }
                         }
                     }
                 } else if group.kind == "followup" {
@@ -1165,6 +1170,130 @@ mod submission_tests {
         assert_eq!(
             state.work_db.get_attention_group(&group.id).unwrap().state,
             "partially_answered"
+        );
+    }
+
+    #[tokio::test]
+    async fn answering_only_design_question_before_collection_completes_waits_for_boundary() {
+        let checker = Arc::new(boss_work_db::FakePrStateChecker::always(
+            boss_work_db::PrOpenState::Open,
+        ));
+        let (state, _dir) = crate::app::tests::test_server_state_with_pr_state_checker(checker.clone());
+        let product = state
+            .work_db
+            .create_product(
+                boss_protocol::CreateProductInput::builder()
+                    .name("Design Q")
+                    .repo_remote_url("https://github.com/spinyfin/mono")
+                    .build(),
+            )
+            .unwrap();
+        let project = state
+            .work_db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(&product.id)
+                    .name("Questions")
+                    .build(),
+            )
+            .unwrap();
+        let design = state
+            .work_db
+            .list_tasks(&product.id, Some(&project.id), None, false)
+            .unwrap()
+            .into_iter()
+            .find(|task| task.kind == boss_protocol::TaskKind::Design)
+            .unwrap();
+        state
+            .work_db
+            .update_work_item(
+                &design.id,
+                boss_protocol::WorkItemPatch {
+                    status: Some("in_review".into()),
+                    pr_url: Some("https://github.com/spinyfin/mono/pull/6029".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let execution = state
+            .work_db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&design.id)
+                    .kind(boss_protocol::ExecutionKind::ProjectDesign)
+                    .status(boss_protocol::ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        let payload = boss_protocol::DesignQuestionProposalPayload {
+            question_type: "yes_no".into(),
+            prompt: "Gate behind a flag?".into(),
+            heading: "rollout".into(),
+            recommendation: "Yes.".into(),
+            choices: Vec::new(),
+        };
+        let submitted = state
+            .work_db
+            .submit_worker_proposal(boss_work_db::SubmitWorkerProposalInput {
+                execution_id: &execution.id,
+                work_item_id: &design.id,
+                kind: boss_protocol::ProposalKind::DesignQuestion,
+                payload_json: &serde_json::to_string(&payload).unwrap(),
+                idempotency_key: "q1",
+            })
+            .unwrap()
+            .unwrap()
+            .proposal;
+        let member_id = submitted.applied_ref.unwrap();
+
+        let sink = crate::app::tests::make_session_sink();
+        handle_answer_attention(
+            dispatch(&state, &sink, None),
+            rpc::AnswerAttention {
+                id: member_id,
+                answer: Some("yes".into()),
+                skip: false,
+                dismiss: false,
+            },
+        )
+        .await;
+        sink.close();
+        let reply = sink.next().await.unwrap().payload;
+        assert!(
+            matches!(reply, FrontendEvent::AttentionGroupUpdated { .. }),
+            "expected stored-answer update while collecting, got {reply:?}"
+        );
+        assert!(
+            state
+                .work_db
+                .list_tasks(&product.id, Some(&project.id), None, false)
+                .unwrap()
+                .iter()
+                .all(|task| task.kind != boss_protocol::TaskKind::Revision),
+            "answering before collection completes must not create a revision"
+        );
+
+        assert!(
+            state
+                .work_db
+                .complete_design_question_collection(
+                    &design.id,
+                    &execution.id,
+                    "https://github.com/spinyfin/mono/pull/6029",
+                )
+                .unwrap()
+        );
+        let outcomes = state.work_db.submit_resolved_question_groups(checker.as_ref()).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(
+            state
+                .work_db
+                .list_tasks(&product.id, Some(&project.id), None, false)
+                .unwrap()
+                .into_iter()
+                .filter(|task| task.kind == boss_protocol::TaskKind::Revision)
+                .count(),
+            1
         );
     }
 }

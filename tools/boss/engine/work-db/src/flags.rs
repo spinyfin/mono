@@ -56,12 +56,17 @@ boss_feature_flags::declare_flags! {
         added_on: boss_feature_flags::FlagDate::new(2026, 12, 31),
     };
 
-    /// Project `boss propose design-question` onto the design's card.
+    /// Project `boss propose design-question` onto the design's card and gate
+    /// answer collection/withdrawal on the submission boundary.
     pub const DESIGN_QUESTION_CARDS: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
         name: "design_question_cards",
-        description: "Stage design questions from `boss propose design-question` onto the design's \
-             card and keep the design in review while they are open. DEFAULT ON. Turn off to store \
-             the proposal without a card; the JSON-file reader still works.",
+        description: "Collect design questions from `boss propose design-question`, hold recovery, \
+             dismissal and actioning until the submitting run finishes with an open design PR, \
+             require the open design PR instead of falling back to a new design task, and withdraw \
+             dropped open questions from complete snapshots. DEFAULT ON. Turn off to emit the \
+             legacy `.attentions.json` prompt instruction, disable withdrawal and revision-time PR \
+             scans, skip collection-boundary gates, and restore the design-task fallback while \
+             keeping additive intake.",
         category: "work",
         default_enabled: true,
         capability_id: None,
