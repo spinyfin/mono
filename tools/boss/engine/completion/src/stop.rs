@@ -668,6 +668,14 @@ impl WorkerCompletionHandler {
         // the head without the revision contributing).
         let already_stop_seen = self.work_db.execution_stop_seen(execution_id).unwrap_or(false);
 
+        // Also cover runs that were already live when the schema upgraded.
+        // A Stop is worker activity; a launch timestamp alone is not, because
+        // failed pre-start attempts retain it while awaiting another attempt.
+        if let Err(err) = self.work_db.pin_execution_pr_head_before(execution_id) {
+            tracing::warn!(execution_id, ?err, "stop event: could not pin starting commit");
+            return StopOutcome::DbError;
+        }
+
         // Stamp the stop_seen marker so the merge poller's SHA-delta gate
         // knows at least one Stop boundary has been observed for this
         // execution. Best-effort — failure does not block the rest of

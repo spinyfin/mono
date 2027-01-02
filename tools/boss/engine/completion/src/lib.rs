@@ -114,7 +114,7 @@ pub use boss_observation_contracts::conflict_stop_gate;
 pub mod driver_teardown;
 pub mod driver_transcript;
 pub mod execution_publisher;
-mod flags;
+pub mod flags;
 pub mod hold_registry;
 pub mod merge_parent_deletion;
 pub mod nudge_breaker;

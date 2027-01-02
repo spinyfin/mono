@@ -9,11 +9,14 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             "ALTER TABLE work_executions ADD COLUMN pr_head_nudge_baseline TEXT;
              ALTER TABLE work_executions ADD COLUMN pr_head_start_pinned INTEGER NOT NULL DEFAULT 0;
-             UPDATE work_executions SET pr_head_start_pinned = 1 WHERE started_at IS NOT NULL;
+             UPDATE work_executions SET pr_head_start_pinned = 1
+                 WHERE stop_seen != 0 OR status IN ('completed', 'waiting_review', 'waiting_merge');
              UPDATE work_executions SET pr_head_nudge_baseline = pr_head_before
                  WHERE pr_head_baseline_absorbed != 0;",
         )?;
     }
+    // A start timestamp can belong to a failed spawn, so it cannot pin a
+    // provisional snapshot on upgrade. Launch and Stop pin active runs.
     // Old absorbed records stay untrusted. Their original start cannot be
     // reconstructed from their final head or the time of a push.
     conn.execute_batch(

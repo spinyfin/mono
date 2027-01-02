@@ -574,13 +574,13 @@ impl WorkerCompletionHandler {
                 return ShaDeltaGateOutcome::Inapplicable;
             }
         };
-        let pr_head_before = match baseline.as_deref() {
+        let nudge_baseline = match baseline.as_deref() {
             Some(s) if !s.is_empty() => s.to_owned(),
             _ => {
                 tracing::debug!(
                     execution_id,
                     bound_pr_url = %bound_pr_url,
-                    "sha-delta gate: bound PR present but pr_head_before snapshot missing; falling through"
+                    "sha-delta gate: bound PR present but nudge_baseline snapshot missing; falling through"
                 );
                 return ShaDeltaGateOutcome::Inapplicable;
             }
@@ -620,11 +620,11 @@ impl WorkerCompletionHandler {
                 return ShaDeltaGateOutcome::Inapplicable;
             }
         };
-        if head_now == pr_head_before {
+        if head_now == nudge_baseline {
             tracing::info!(
                 execution_id,
                 bound_pr_url = %bound_pr_url,
-                pr_head_before = %pr_head_before,
+                nudge_baseline = %nudge_baseline,
                 "sha-delta gate: bound PR head unchanged — worker did not contribute"
             );
             ShaDeltaGateOutcome::NoContribution {
@@ -635,7 +635,7 @@ impl WorkerCompletionHandler {
             tracing::info!(
                 execution_id,
                 bound_pr_url = %bound_pr_url,
-                pr_head_before = %pr_head_before,
+                nudge_baseline = %nudge_baseline,
                 head_now = %head_now,
                 "sha-delta gate: bound PR head moved — contribution verified"
             );

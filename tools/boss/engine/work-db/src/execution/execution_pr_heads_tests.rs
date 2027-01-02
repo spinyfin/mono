@@ -66,10 +66,11 @@ fn upgrade_preserves_old_absorbed_evidence_and_does_not_invent_a_start() {
     conn.execute_batch(
         "CREATE TABLE work_executions (
         id TEXT PRIMARY KEY, started_at TEXT, pr_head_before TEXT,
+        status TEXT NOT NULL, stop_seen INTEGER NOT NULL DEFAULT 0,
         pr_head_baseline_absorbed INTEGER NOT NULL DEFAULT 0);
-        INSERT INTO work_executions VALUES ('absorbed', '1', 'overwritten', 1);
-        INSERT INTO work_executions VALUES ('missing', '1', NULL, 0);
-        INSERT INTO work_executions VALUES ('prestart', NULL, 'provisional', 0);",
+        INSERT INTO work_executions VALUES ('absorbed', '1', 'overwritten', 'running', 1, 1);
+        INSERT INTO work_executions VALUES ('missing', '1', NULL, 'completed', 0, 0);
+        INSERT INTO work_executions VALUES ('prestart', '1', 'provisional', 'ready', 0, 0);",
     )
     .unwrap();
     migrate(&conn).unwrap();

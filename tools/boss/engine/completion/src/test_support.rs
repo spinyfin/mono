@@ -34,8 +34,12 @@ const FIXTURE_BUILD_IDENTITY: &str = "completion-test-build";
 /// Keeping this explicit prevents an unrelated suite from silently turning
 /// into a test of the new authority gate.
 pub fn legacy_inference_flags(path: &std::path::Path) -> Arc<crate::feature_flags::FeatureFlagsStore> {
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+    let mut registry = boss_feature_flags::REGISTRY.clone();
+    registry.extend(crate::flags::FLAGS.iter().map(|entry| entry.spec.clone()));
+    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::with_registries(
         path.join("feature-flags.toml"),
+        registry,
+        boss_feature_flags::EXPERIMENT_REGISTRY.clone(),
     ));
     flags.load().unwrap();
     flags.set("pr_inference_recovery_only", false).unwrap();
