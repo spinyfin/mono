@@ -8,16 +8,15 @@ use boss_client_grpc::MethodPolicy;
 use boss_protocol::rpc::replies::{AutomationStateResult, DispatchConcurrencyResult, DispatchStateResult, SettingSet};
 use boss_protocol::{FrontendEvent, FrontendRequest};
 use boss_protocol_client_convert::{
-    ConvertError, DispatchSnapshot, automation_state_to_proto, dispatch_concurrency_to_proto,
-    dispatch_focus_action_from_proto, dispatch_focus_state_to_proto, dispatch_snapshot_to_proto,
-    dispatch_state_to_proto, engine_condition_to_proto, optional_dispatch_pause_scope_from_proto, setting_set_to_proto,
-    stuck_report_to_proto,
+    DispatchSnapshot, automation_state_to_proto, dispatch_concurrency_to_proto, dispatch_focus_action_from_proto,
+    dispatch_focus_state_to_proto, dispatch_snapshot_to_proto, dispatch_state_to_proto, engine_condition_to_proto,
+    optional_dispatch_pause_scope_from_proto, setting_set_to_proto, stuck_report_to_proto,
 };
 use boss_protocol_client_operator::v1 as proto;
 use tonic::{Request, Response, Status};
 
 use crate::OperatorRuntime;
-use crate::read::{caller_peer_pid, operator_read, operator_request, operator_write};
+use crate::read::{caller_peer_pid, convert_failed, operator_read, operator_request, operator_write, unexpected_event};
 
 pub const POLICIES: &[MethodPolicy] = &[
     operator_read("/boss.client.v1.SettingsService/GetDispatchState"),
@@ -29,14 +28,6 @@ pub const POLICIES: &[MethodPolicy] = &[
     operator_read("/boss.client.v1.SettingsService/GetStuckReport"),
     operator_write("/boss.client.v1.SettingsService/SetSetting"),
 ];
-
-fn convert_status(error: ConvertError) -> Box<Status> {
-    Box::new(Status::invalid_argument(error.to_string()))
-}
-
-fn unexpected(op: &str, event: &FrontendEvent) -> Box<Status> {
-    Box::new(Status::internal(format!("unexpected {op} response: {event:?}")))
-}
 
 fn required_event(event: FrontendEvent) -> Result<FrontendEvent, Box<Status>> {
     match event {
@@ -85,7 +76,7 @@ fn dispatch_state_from_event(event: FrontendEvent) -> Result<DispatchStateResult
             scope,
             origin,
         }),
-        other => Err(unexpected("GetDispatchState", &other)),
+        other => Err(unexpected_event("GetDispatchState", &other)),
     }
 }
 
@@ -100,7 +91,7 @@ fn automation_state_from_event(event: FrontendEvent) -> Result<AutomationStateRe
             paused_since_epoch_s,
             reason,
         }),
-        other => Err(unexpected("GetAutomationState", &other)),
+        other => Err(unexpected_event("GetAutomationState", &other)),
     }
 }
 
@@ -115,7 +106,7 @@ pub(crate) async fn get_dispatch_state(
         automation_state_from_event(dispatch(runtime, peer_pid, FrontendRequest::GetAutomationState).await?)?;
     let (spawn_failure_streaks, issues) = match dispatch(runtime, peer_pid, FrontendRequest::GetEngineHealth).await? {
         FrontendEvent::EngineHealthResult { report } => (report.spawn_failure_streaks, report.issues),
-        other => return Err(unexpected("GetEngineHealth", &other)),
+        other => return Err(unexpected_event("GetEngineHealth", &other)),
     };
     let (focus, focus_error) = match best_effort(runtime, peer_pid, FrontendRequest::GetDispatchFocus).await {
         Ok(FrontendEvent::DispatchFocusResult { focus }) => (Some(focus), None),
@@ -146,7 +137,7 @@ pub(crate) async fn set_dispatch_paused(
 ) -> Result<Response<proto::DispatchPauseState>, Box<Status>> {
     let peer_pid = caller_peer_pid(&request);
     let body = request.into_inner();
-    let scope = optional_dispatch_pause_scope_from_proto(body.scope).map_err(convert_status)?;
+    let scope = optional_dispatch_pause_scope_from_proto(body.scope).map_err(convert_failed)?;
     let event = dispatch(
         runtime,
         peer_pid,
@@ -188,7 +179,7 @@ pub(crate) async fn update_dispatch_focus(
 ) -> Result<Response<proto::DispatchFocusState>, Box<Status>> {
     let peer_pid = caller_peer_pid(&request);
     let body = request.into_inner();
-    let action = dispatch_focus_action_from_proto(body.action).map_err(convert_status)?;
+    let action = dispatch_focus_action_from_proto(body.action).map_err(convert_failed)?;
     let event = dispatch(
         runtime,
         peer_pid,
@@ -200,7 +191,7 @@ pub(crate) async fn update_dispatch_focus(
     .await?;
     match event {
         FrontendEvent::DispatchFocusResult { focus } => Ok(Response::new(dispatch_focus_state_to_proto(&focus))),
-        other => Err(unexpected("UpdateDispatchFocus", &other)),
+        other => Err(unexpected_event("UpdateDispatchFocus", &other)),
     }
 }
 
@@ -228,7 +219,7 @@ pub(crate) async fn set_dispatch_concurrency(
                 clamped_from,
             },
         ))),
-        other => Err(unexpected("SetDispatchConcurrency", &other)),
+        other => Err(unexpected_event("SetDispatchConcurrency", &other)),
     }
 }
 
@@ -242,7 +233,7 @@ pub(crate) async fn get_conditions(
             enabled,
             conditions: conditions.iter().map(engine_condition_to_proto).collect(),
         })),
-        other => Err(unexpected("GetConditions", &other)),
+        other => Err(unexpected_event("GetConditions", &other)),
     }
 }
 
@@ -265,7 +256,7 @@ pub(crate) async fn get_stuck_report(
         FrontendEvent::StuckReport { report } => Ok(Response::new(proto::GetStuckReportResponse {
             report: Some(stuck_report_to_proto(&report)),
         })),
-        other => Err(unexpected("GetStuckReport", &other)),
+        other => Err(unexpected_event("GetStuckReport", &other)),
     }
 }
 
@@ -300,6 +291,6 @@ pub(crate) async fn set_setting(
             int_value,
             coordinators,
         }))),
-        other => Err(unexpected("SetSetting", &other)),
+        other => Err(unexpected_event("SetSetting", &other)),
     }
 }

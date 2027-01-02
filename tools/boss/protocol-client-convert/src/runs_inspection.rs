@@ -15,14 +15,7 @@ use boss_protocol_client_operator::v1 as proto;
 use crate::runs::{
     execution_status_from_proto, execution_status_to_proto, experiments_from_proto, experiments_to_proto,
 };
-use crate::{ConvertError, u64_to_usize};
-
-fn u32_to_u8(field: &'static str, value: u32) -> Result<u8, ConvertError> {
-    u8::try_from(value).map_err(|_| ConvertError::OutOfRange {
-        field,
-        value: value as u64,
-    })
-}
+use crate::{ConvertError, u32_to_u8, u64_to_usize};
 
 proto_enum!(
     worker_activity_to_proto,

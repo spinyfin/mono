@@ -261,3 +261,43 @@ async fn flags_traffic_review_do_not_fall_back_when_api_is_missing_or_unimplemen
     }
     frontend_task.abort();
 }
+
+#[tokio::test]
+async fn refused_settings_changes_preserve_command_prefixes_without_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    let engine = Engine::start_with_settings_refusal(dir.path(), db, true).await;
+    let cases: &[(&[&str], &str)] = &[
+        (&["flags", "set", PARK_FLAG, "on"], "feature flag change refused"),
+        (&["flags", "unset", PARK_FLAG], "feature flag change refused"),
+        (
+            &["dispatch", "traffic-split", "--claude", "100"],
+            "driver traffic split request refused",
+        ),
+        (
+            &["dispatch", "traffic-split", "--level", "grok=a_lot"],
+            "driver traffic split request refused",
+        ),
+        (
+            &["dispatch", "pacing", "claude", "--cap", "4"],
+            "driver traffic split request refused",
+        ),
+        (
+            &["dispatch", "bedrock-concurrency", "--set", "3"],
+            "driver traffic split request refused",
+        ),
+    ];
+    for (command, prefix) in cases {
+        let before = hits(&engine);
+        let output = run_cmd(&engine, command).await;
+        assert_eq!(output.status.code(), Some(1), "{command:?}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains(&format!("{prefix}: interactive admission required")),
+            "{command:?}: {}",
+            stderr(&output)
+        );
+        assert!(engine.reads() > before.reads, "refusal must come from the API");
+        assert_eq!(engine.legacy_operator(), before.legacy, "a refusal must not fall back");
+    }
+    engine.stop().await;
+}

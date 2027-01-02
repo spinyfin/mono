@@ -80,14 +80,10 @@ pub(crate) fn unexpected_event(context: &str, event: &FrontendEvent) -> Box<Stat
     Box::new(Status::internal(format!("unexpected {context} response: {event:?}")))
 }
 
-/// Map a worker-tier refusal or engine error onto the same prefixes the
-/// older-socket commands print; leave success events for the caller.
-pub(crate) fn engine_error(refused: &str, failed: &str, event: FrontendEvent) -> Result<FrontendEvent, Box<Status>> {
+/// Map engine errors onto the prefixes the older-socket commands print.
+/// Admission refusals are returned as statuses by dispatch_local_request.
+pub(crate) fn engine_error(failed: &str, event: FrontendEvent) -> Result<FrontendEvent, Box<Status>> {
     match event {
-        FrontendEvent::WorkerTierDenied { denial } => Err(Box::new(Status::failed_precondition(format!(
-            "{refused}: {}",
-            denial.message
-        )))),
         FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
             Err(Box::new(Status::failed_precondition(format!("{failed}: {message}"))))
         }

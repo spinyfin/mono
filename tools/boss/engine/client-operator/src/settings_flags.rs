@@ -26,7 +26,7 @@ pub(crate) async fn list_feature_flags(
     let event = runtime
         .dispatch_local_request(caller_peer_pid(&request), FrontendRequest::ListFeatureFlags)
         .await?;
-    match engine_error("listing feature flags failed", "listing feature flags failed", event)? {
+    match engine_error("listing feature flags failed", event)? {
         FrontendEvent::FeatureFlagsList { flags, experiments } => {
             Ok(Response::new(feature_flags_list_to_proto(&flags, &experiments)))
         }
@@ -72,7 +72,7 @@ pub(crate) async fn unset_feature_flag(
 }
 
 fn flag_set_response(event: FrontendEvent) -> Result<Response<proto::SetFeatureFlagResponse>, Box<Status>> {
-    match engine_error("feature flag change refused", "feature flag change failed", event)? {
+    match engine_error("feature flag change failed", event)? {
         FrontendEvent::FeatureFlagSet { name, enabled } => {
             Ok(Response::new(proto::SetFeatureFlagResponse { name, enabled }))
         }

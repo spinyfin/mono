@@ -448,7 +448,10 @@ fn handle_moved_request(
             fixture.traffic.lock().unwrap().max_workers = max_workers;
             traffic_result(&fixture.traffic.lock().unwrap())
         }
-        FrontendRequest::TriggerPrReview { pr_number, .. } => match pr_number {
+        FrontendRequest::TriggerPrReview { pr_number, repo } => match pr_number {
+            42 if repo.as_deref() != Some("example/repo") => FrontendEvent::WorkError {
+                message: format!("expected repository example/repo, received {repo:?}"),
+            },
             1 => FrontendEvent::WorkError {
                 message: format!(
                     "cannot start review batch: review-pool reservation capacity exhausted \
@@ -508,6 +511,7 @@ fn handle_moved_request(
 /// typed API surface.
 #[derive(bon::Builder)]
 struct EngineOperations {
+    refuse_settings: bool,
     api_inspection_log: RequestLog,
     reads: Arc<AtomicUsize>,
     live_metrics: Arc<std::sync::Mutex<Vec<MetricLiveEntry>>>,
@@ -579,6 +583,20 @@ impl RuntimeExtension for EngineOperations {
         _peer_pid: Option<i32>,
         request: FrontendRequest,
     ) -> Result<FrontendEvent, Box<Status>> {
+        if self.refuse_settings
+            && matches!(
+                &request,
+                FrontendRequest::SetFeatureFlag { .. }
+                    | FrontendRequest::UnsetFeatureFlag { .. }
+                    | FrontendRequest::SetDriverTrafficLevel { .. }
+                    | FrontendRequest::SetDriverTrafficSplit { .. }
+                    | FrontendRequest::SetDriverPacingOverride { .. }
+                    | FrontendRequest::SetBedrockMaxWorkers { .. }
+            )
+        {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            return Err(Box::new(Status::permission_denied("interactive admission required")));
+        }
         if let Some(event) = fixture_inspection_reply(&request) {
             self.api_inspection_log.lock().unwrap().push(format!("{request:?}"));
             self.reads.fetch_add(1, Ordering::SeqCst);
@@ -864,6 +882,10 @@ pub struct Engine {
 
 impl Engine {
     pub async fn start(dir: &Path, db: WorkDb) -> Self {
+        Self::start_with_settings_refusal(dir, db, false).await
+    }
+
+    pub async fn start_with_settings_refusal(dir: &Path, db: WorkDb, refuse_settings: bool) -> Self {
         let frontend = dir.join("engine.sock");
         let live_metrics = Arc::new(std::sync::Mutex::new(Vec::new()));
         let legacy_transcripts = Arc::new(AtomicUsize::new(0));
@@ -905,6 +927,7 @@ impl Engine {
         });
         let (changes_tx, _) = broadcast::channel(16);
         let operations = EngineOperations::builder()
+            .refuse_settings(refuse_settings)
             .api_inspection_log(api_inspection_log.clone())
             .reads(reads.clone())
             .live_metrics(live_metrics.clone())
