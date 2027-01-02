@@ -1,5 +1,4 @@
 load("@mono_crates_rs//bossctl:data.bzl", "all_crate_deps")
-load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 rust_library(
@@ -50,6 +49,10 @@ rust_library(
     crate_name = "bossctl",
     crate_root = "src/lib.rs",
     edition = "2024",
+    # Production bossctl code reaches the engine only through its socket.
+    # The bazel-forbidden-deps checkleft rules `bossctl-lib-no-engine` and
+    # `bossctl-bin-no-engine` keep the engine core, runtime, app, and work
+    # database out of bossctl's production compile-input closure.
     deps = [
         "//tools/boss/backoff",
         "//tools/boss/bossctl-offline-args",
@@ -229,47 +232,6 @@ filegroup(
     visibility = [
         "//tools/boss/engine/core:__pkg__",
     ],
-)
-
-# ── Engine-link guard ────────────────────────────────────────────────────────
-#
-# bossctl talks to the engine through the typed client API. Keep engine_lib,
-# the engine runtime, engine/app, and the work database out of its production
-# closure so an engine change no longer rebuilds it and a command cannot grow
-# a direct engine/database path again. Traverse only `deps` edges from the
-# binary so its intentional `data` edge to bossctl-offline stays out.
-_ENGINE_LINK_GUARD_FILTER = 'filter("^//tools/boss/engine/core:(engine_lib|engine_lib_test|runtime|runtime_test_support)$|^//tools/boss/engine/app:app$|^//tools/boss/engine/work-db:work-db$", %s)'
-
-genquery(
-    name = "bossctl_engine_deps",
-    expression = _ENGINE_LINK_GUARD_FILTER % 'deps(labels("deps", //tools/boss/bossctl:bossctl))',
-    scope = [
-        "//tools/boss/bossctl",
-    ],
-)
-
-# Positive control: the same filter over the engine binary must find
-# engine_lib, runtime, engine/app and work-db, so an empty bossctl result
-# cannot mean the query rotted.
-genquery(
-    name = "bossctl_engine_deps_positive_control",
-    expression = _ENGINE_LINK_GUARD_FILTER % "deps(//tools/boss/engine/core:engine)",
-    scope = ["//tools/boss/engine/core:engine"],
-)
-
-py_test(
-    name = "dependency_boundary_test",
-    size = "small",
-    srcs = ["tests/dependency_boundary_test.py"],
-    args = [
-        "$(location :bossctl_engine_deps)",
-        "$(location :bossctl_engine_deps_positive_control)",
-    ],
-    data = [
-        ":bossctl_engine_deps",
-        ":bossctl_engine_deps_positive_control",
-    ],
-    main = "tests/dependency_boundary_test.py",
 )
 
 rust_test(

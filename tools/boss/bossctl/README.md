@@ -90,8 +90,9 @@ reaches a worker pane.
 `bossctl` depends on `boss-protocol` for the shared domain types and RPC
 shapes, on `boss-client` for the typed engine client, and on leaf crates for
 rendering and formatting. It does not link the engine, its runtime, or the
-work database; `tests/dependency_boundary_test.py` fails the build if any of
-those edges comes back. It is a top-level binary — nothing else in the
-monorepo depends on it. Verbs whose engine-side surface does not yet exist
+work database. The `bazel-forbidden-deps` checkleft rules
+`bossctl-lib-no-engine` and `bossctl-bin-no-engine` fail if those edges come
+back. It is a top-level binary — nothing else in the monorepo depends on it.
+Verbs whose engine-side surface does not yet exist
 return a structured `not_implemented` response rather than failing, so the
 coordinator can discover which controls are still pending.
