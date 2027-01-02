@@ -237,7 +237,7 @@ enum MarkdownEditorialMetrics {
     /// Extra leading between a paragraph's wrapped lines, in ems of that
     /// paragraph's own (already `bodyScale`d) font. SwiftUI `lineSpacing` is
     /// additional to the font's natural line box: measured via NSFont at the
-    /// enlarged editorial body size (19.04pt), the system sans's natural box
+    /// enlarged macOS editorial body size (14.56pt), the system sans's natural box
     /// is ~1.178em, so 0.47em of extra leading yields an effective line
     /// height of ~1.65em — the top of the 1.6–1.65 reference range.
     static let editorialBodyLeading: CGFloat = 0.47

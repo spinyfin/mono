@@ -1,0 +1,598 @@
+{
+  "number": 2860,
+  "size": "Large",
+  "title": "Give a restarted coordinator a handoff note from the previous session",
+  "introduction": "The coordinator is the long-running Claude session the owner uses to direct work. When it restarts, after an update, a crash or a reset, the new session started with no knowledge of what was said to the old one. The PR gives an example: work was filed against a CI host that had already been reported as shut down.\n\nThis PR adds a handoff note. The coordinator keeps a short note up to date with `boss handoff write`, and the engine gives it to each new coordinator session in a start brief, the session's first prompt. The brief says when the note was written and whether the session that just ended wrote it.",
+  "guideSource": "Adapted by hand from `tools/boss/docs/evaluations/automatic-pr-review-guides/runs/2026-11-18/mono-2860/guide-production.md`; checked against the merged PR diff.",
+  "passages": [
+    {
+      "id": "rolling",
+      "title": "Ask the coordinator to keep the note up to date",
+      "prose": "The coordinator's instructions gain a section on the handoff note: what belongs in it (facts, decisions, open threads and things not to do) and when to rewrite it. The coordinator rewrites it whenever one of those changes and before it agrees to a restart. Writing it only at shutdown would not work, because the restarts this covers give the session no chance to write anything first.",
+      "summary": "Tell the coordinator what to put in the note and when to rewrite it.",
+      "explanation": "The new section tells the coordinator to run `boss handoff write` whenever an important fact, decision or open thread changes, and before it acknowledges a restart. Each write replaces the whole note, so facts that are still true must be written again. The prompt gives the `16` kibibyte limit and tells the next session to check dated facts before acting on them.\n\nThis is an instruction to the model. Nothing forces a write after every message, so a crash can still lose the newest facts.",
+      "context": "`BossPaneModel.swift` holds the coordinator's instructions. The engine stores the note and passes it on, but it only has what the model wrote, so the new session is asked to treat it as a dated record, not as full memory.",
+      "path": "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift",
+      "key": "When to refresh it",
+      "question": "Is the note sure to have the latest decision?",
+      "answer": "No. Keeping it current is an instruction to the model. The engine stores, checks and delivers whatever was saved. If the session exits before writing, the newest facts are lost, which is why the new session is asked to treat the note as dated.",
+      "request": "Say more plainly in the guide that decisions made after the last write can be lost.",
+      "keyRanges": [
+        {
+          "path": "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift",
+          "start": 440,
+          "end": 447
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift",
+          "start": 460,
+          "end": 464
+        }
+      ],
+      "elsewhere": []
+    },
+    {
+      "id": "storage",
+      "title": "Store one note in the engine",
+      "prose": "`boss handoff write` sends the note to the engine. The engine trims it, rejects it if it is empty or over 16 kibibytes, and saves it as one value in its existing metadata table, with the time it was written and the spawn token, the id of the coordinator session that wrote it. Each write replaces the last note; no history is kept.\n\nReading the note has three results: no note, a note, or a note that cannot be read. An unreadable note is reported as an error, so the new session does not mistake it for having nothing to hand over.",
+      "summary": "Check the note, then save it as one value with its time and writer.",
+      "explanation": "`validate_handoff_body` trims the text and rejects it if it is empty or larger than `MAX_HANDOFF_BYTES`, which is `16 * 1024` bytes. The request handler runs this check before calling `set_coordinator_handoff` (elsewhere, in `app/coordinator_handoff.rs`), so a rejected write leaves the previous note in place.\n\nThe setter saves the text together with the write time and the writer's spawn token, replacing the previous value.",
+      "context": "Reading returns one of three states: missing, present or unreadable. Bad JSON or a storage error shows up as unreadable, not as an empty note. The spawn token comes from the engine's record of the current coordinator session. It says which session the note belongs to; it does not prove which process sent it.",
+      "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+      "key": "validate_handoff_body",
+      "question": "Does this keep a history of every note?",
+      "answer": "No. Each accepted write replaces the one saved value: the latest note, its time and its writer. A blank or oversized write is rejected before that, so the last good note stays.",
+      "request": "Show an example of a rejected write leaving the previous note in place.",
+      "keyRanges": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 57,
+          "end": 57
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 187,
+          "end": 202
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 207,
+          "end": 224
+        }
+      ],
+      "elsewhere": [
+        {
+          "names": ["app/coordinator_handoff.rs"],
+          "path": "tools/boss/engine/core/src/app/coordinator_handoff.rs",
+          "start": 79,
+          "end": 98
+        }
+      ]
+    },
+    {
+      "id": "identity",
+      "title": "Save the old session's token before starting a new one",
+      "prose": "Each coordinator session has a spawn token. The start brief says whether the note was written by the session that just ended, which needs that session's token. Starting a new session replaces the stored token, so the PR reads the old record first.\n\nA coordinator session that is still running after an engine restart is kept as it is and gets no brief.",
+      "summary": "Read the outgoing session's record before recording the new one.",
+      "explanation": "`previous` is read before the new `spawn_token` is generated and recorded. It is then passed to `prepare_session_start_brief`, which compares it with the note's writer. In the other order, a note from the session that just ended would be compared with the new session's token and look like an older session's note.\n\nOnly a new session takes this path. A session that is still running is adopted and keeps its own context.",
+      "context": "A terminal session can outlive the coordinator process inside it. The engine uses this to choose between adopting a running session and starting a new one; only a new one needs the note. The start reason, also passed to the brief, says why the session started: first start, terminal session missing, process exited, reset or model change.",
+      "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+      "key": "let previous = work_db",
+      "question": "Does every engine restart give the coordinator another brief?",
+      "answer": "No. A coordinator session that is still running is adopted and keeps its own context. The brief goes only to new sessions, including ones started because the process died or the terminal session was gone.",
+      "request": "Add an example that shows an adopted session next to a new one.",
+      "keyRanges": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 680,
+          "end": 680
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 703,
+          "end": 714
+        }
+      ],
+      "elsewhere": []
+    },
+    {
+      "id": "delivery",
+      "title": "Pass the brief as the new session's first prompt",
+      "prose": "The engine writes the start brief to a file and passes its contents to the new session as its first prompt, the same way worker sessions get theirs. The brief says why the session started and includes the note.\n\nIf the file cannot be written, the session gets a short notice instead, naming the error and pointing to `boss handoff show`.",
+      "summary": "Start the session with the brief, or with a notice if it cannot be written.",
+      "explanation": "The launch command now takes `initial_prompt`. When the brief is written, the helper returns a quoted shell expression that reads the file into that argument. When writing fails, it returns a notice with the error and the command `boss handoff show`, so the session can still fetch the note.",
+      "context": "`prepare_session_start_brief` builds the brief from the note, the old session's record and the start reason. It records an audit event for each launch, and a failure if the file could not be written. Passing the brief at launch means the first turn receives it; it cannot make the model follow it.",
+      "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+      "key": "The engine could not write your session-start handoff brief",
+      "question": "What happens if the brief file cannot be written?",
+      "answer": "The session gets a short notice naming the error and telling it to fetch the note with `boss handoff show`. The failure is also recorded. The session still starts, but it is not told the note arrived.",
+      "request": "Add a test that the notice includes the file-write error.",
+      "keyRanges": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 732,
+          "end": 735
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 816,
+          "end": 817
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 824,
+          "end": 830
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 843,
+          "end": 852
+        }
+      ],
+      "elsewhere": []
+    },
+    {
+      "id": "freshness",
+      "title": "Label the note as present, stale or writer unknown",
+      "prose": "The brief labels the note by comparing its writer's spawn token with the session that just ended. If they match, the note is present. If another session wrote it, it is stale. If there is no writer token or no record of the previous session, the writer is unknown.\n\nThe brief also gives the write time as a date and as an age, and tells the new session to check time-sensitive facts before acting on them. Even a note from the last session may be out of date.",
+      "summary": "Say whether the session that just ended wrote the note.",
+      "explanation": "`by_previous` is true only when the outgoing session's `spawn_token` is not empty and equals the note's `writer_spawn_token`. Then the note is labelled present, written by the session that just ended. A different writer is labelled stale, and an empty writer or missing session record is labelled writer unknown.\n\nNo age limit is applied. The brief shows when the note was written and says its facts are current as of that time, not now.",
+      "context": "The brief handles a missing or unreadable note separately from these labels. On the very first coordinator session no note is expected; after that, a missing note is reported as lost context.",
+      "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+      "key": "HANDOFF PRESENT (writer unknown)",
+      "question": "If the last session wrote the note, can its facts be trusted?",
+      "answer": "Not on their own. A match shows who wrote the note, not that its facts are still true. The brief gives the write time and asks the new session to check time-sensitive facts first.",
+      "request": "Make it clearer that a note from the last session can still be out of date.",
+      "keyRanges": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 289,
+          "end": 318
+        }
+      ],
+      "elsewhere": []
+    },
+    {
+      "id": "permissions",
+      "title": "Keep workers from reading or writing the note",
+      "prose": "The two new requests, reading and writing the note, are marked coordinator-only in the worker policy. Worker connections are refused them when the existing worker access check is on. No new permission mechanism is added.",
+      "summary": "Mark both note requests coordinator-only.",
+      "explanation": "Every new coordinator session reads the note, so a worker that could write it could change the coordinator's instructions. `GetCoordinatorHandoff` and `SetCoordinatorHandoff` are added to the existing list that returns `coordinator(...)`, which refuses a worker connection when the worker access check is on.",
+      "context": "The policy sorts requests into access levels, and the connection check applies them before a request runs. Tests for the refusal are in the full file list. The spawn token on a note says which session it belongs to; it is not a check on who sent it.",
+      "path": "tools/boss/engine/worker-policy/src/policy.rs",
+      "key": "SetCoordinatorHandoff",
+      "question": "Does the note prove who wrote it?",
+      "answer": "No. The engine records the current coordinator session's spawn token, and workers are refused by the existing access check. Neither proves that the process that sent the text is the coordinator.",
+      "request": "Say in the command help that the spawn token on a note is not an access check.",
+      "keyRanges": [
+        {
+          "path": "tools/boss/engine/worker-policy/src/policy.rs",
+          "start": 113,
+          "end": 115
+        },
+        {
+          "path": "tools/boss/engine/worker-policy/src/policy.rs",
+          "start": 129,
+          "end": 132
+        },
+        {
+          "path": "tools/boss/engine/worker-policy/src/policy.rs",
+          "start": 435,
+          "end": 436
+        },
+        {
+          "path": "tools/boss/engine/worker-policy/src/policy.rs",
+          "start": 442,
+          "end": 446
+        }
+      ],
+      "elsewhere": []
+    },
+    {
+      "id": "tests",
+      "title": "Test a saved fact reaching a new session",
+      "prose": "The main test saves a note saying a host is shut down, then simulates the coordinator process dying while its terminal session stays. It checks that a new session starts with a new spawn token and that its brief contains the fact, labelled present.\n\nOther tests cover stale, missing and unreadable notes, validation, and the request handlers. None runs a real model, so they show the note is delivered, not that the model acts on it.",
+      "summary": "Check that a saved fact reaches the new session.",
+      "explanation": "In the fake terminal service, `\"1\"` means the coordinator process is dead; `\"0\"`, in the omitted setup, means it is running. After `ensure_for_attach`, the test requires a different `spawn_token`, a new-session call, the saved fact in the brief, and the present label. It also checks that the note is not labelled stale, which would catch reading the old token in the wrong order.",
+      "context": "The test uses an in-memory database, temporary files and a fake terminal service, so it can read the launch command and the brief without starting a coordinator.",
+      "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+      "key": "greyarea is shut down",
+      "question": "Does this prove the new session follows the note?",
+      "answer": "No. The test shows the new session is given the saved fact with the right label. It does not run a model or check what the model does with it.",
+      "request": "Add a manual check that an instruction the owner reversed stays reversed after a restart.",
+      "keyRanges": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 2123,
+          "end": 2124
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 2132,
+          "end": 2137
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 2139,
+          "end": 2159
+        }
+      ],
+      "elsewhere": [
+        {
+          "names": ["\"0\""],
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 2125,
+          "end": 2131
+        }
+      ]
+    }
+  ],
+  "annotations": [
+    {
+      "id": "boss handoff write",
+      "name": "boss handoff write",
+      "value": "Replaces the previous note",
+      "meaning": "Saves the note the next session will receive. The prompt asks for it during normal work, not only at shutdown.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift",
+        "line": 444,
+        "text": "    **Write it with `boss handoff write`**, from stdin with a heredoc (no scratch file, no Write tool):"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift",
+          "start": 440,
+          "end": 447
+        }
+      ]
+    },
+    {
+      "id": "boss handoff show",
+      "name": "boss handoff show",
+      "value": "Reads the stored note",
+      "meaning": "Reads the saved note. A new session uses it when the start brief could not be written.",
+      "definition": {
+        "path": "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift",
+        "line": 464,
+        "text": "    **On your first turn after a restart** the brief tells you one of: present (written by the session that just ended), stale (left by an earlier session — the one that just ended never wrote one), missing (no session ever wrote one), or unreadable. State which in your first reply, treat every fact in it as \"as of when it was written\", confirm before acting on any of it, then write a fresh handoff so the next session is handed *your* knowledge. `boss handoff show` re-reads the stored handoff at any time (after context compaction, for instance); \"no handoff is stored\" and \"stored but unreadable\" are different answers and it distinguishes them."
+      },
+      "uses": [
+        {
+          "path": "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift",
+          "start": 460,
+          "end": 464
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 843,
+          "end": 852
+        }
+      ]
+    },
+    {
+      "id": "MAX_HANDOFF_BYTES",
+      "name": "MAX_HANDOFF_BYTES",
+      "value": "16 × 1024 bytes · 16 KiB",
+      "meaning": "The largest note accepted, after trimming. A larger note is rejected and the saved one stays.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+        "line": 57,
+        "text": "pub(crate) const MAX_HANDOFF_BYTES: usize = 16 * 1024;"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 57,
+          "end": 57
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 207,
+          "end": 224
+        }
+      ]
+    },
+    {
+      "id": "HANDOFF_METADATA_KEY",
+      "name": "HANDOFF_METADATA_KEY",
+      "value": "coordinator.handoff",
+      "meaning": "The one metadata value each write replaces, so no history of notes builds up.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+        "line": 51,
+        "text": "pub(crate) const HANDOFF_METADATA_KEY: &str = \"coordinator.handoff\";"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 187,
+          "end": 202
+        }
+      ]
+    },
+    {
+      "id": "writer_spawn_token",
+      "name": "writer_spawn_token",
+      "value": "Recorded writer session; no fixed default",
+      "meaning": "The spawn token of the session that wrote the note, used to tell whether the session that just ended wrote it.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+        "line": 73,
+        "text": "    pub(crate) writer_spawn_token: String,"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 187,
+          "end": 202
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 289,
+          "end": 318
+        }
+      ]
+    },
+    {
+      "id": "written_at",
+      "name": "written_at",
+      "value": "Write time in Unix seconds",
+      "meaning": "When the note was written. Shown in the brief; no age limit is applied.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+        "line": 69,
+        "text": "    pub(crate) written_at: i64,"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 187,
+          "end": 202
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 289,
+          "end": 318
+        }
+      ]
+    },
+    {
+      "id": "validate_handoff_body",
+      "name": "validate_handoff_body",
+      "value": "Trim, then reject blank or over 16 KiB",
+      "meaning": "Checks a new note before it is saved. A rejected note leaves the previous one in place.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+        "line": 207,
+        "text": "pub(crate) fn validate_handoff_body(body: &str) -> std::result::Result<String, String> {"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 207,
+          "end": 224
+        }
+      ]
+    },
+    {
+      "id": "previous",
+      "name": "previous",
+      "value": "Outgoing session record, if present",
+      "meaning": "The outgoing session's record, read before the new launch replaces it.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+        "line": 703,
+        "text": "    let previous = work_db"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 703,
+          "end": 714
+        }
+      ]
+    },
+    {
+      "id": "spawn_token",
+      "name": "spawn_token",
+      "value": "New token for each fresh launch",
+      "meaning": "Identifies one coordinator session. Each new session gets a new one.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+        "line": 706,
+        "text": "    let spawn_token = generate_token();"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 703,
+          "end": 714
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 2132,
+          "end": 2137
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 2139,
+          "end": 2159
+        }
+      ]
+    },
+    {
+      "id": "COORDINATOR_SESSION_NAME",
+      "name": "COORDINATOR_SESSION_NAME",
+      "value": "boss-coordinator",
+      "meaning": "The terminal session that can outlive the coordinator process, which is why a dead process still needs a new session.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+        "line": 26,
+        "text": "pub const COORDINATOR_SESSION_NAME: &str = \"boss-coordinator\";"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 703,
+          "end": 714
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 2139,
+          "end": 2159
+        }
+      ]
+    },
+    {
+      "id": "initial_prompt",
+      "name": "initial_prompt",
+      "value": "Start brief or an inline recovery notice",
+      "meaning": "The first prompt of the new session: the start brief, or a notice if the brief could not be written.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+        "line": 714,
+        "text": "    let initial_prompt = prepare_session_start_brief(work_db, working_directory, previous.as_ref(), reason);"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 703,
+          "end": 714
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 732,
+          "end": 735
+        }
+      ]
+    },
+    {
+      "id": "prepare_session_start_brief",
+      "name": "prepare_session_start_brief",
+      "value": "Returns a shell-quoted first prompt",
+      "meaning": "Builds the start brief from the note and the outgoing session's record, or a notice if the file cannot be written.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+        "line": 782,
+        "text": "fn prepare_session_start_brief("
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 703,
+          "end": 714
+        }
+      ]
+    },
+    {
+      "id": "by_previous",
+      "name": "by_previous",
+      "value": "true only for a nonempty matching token",
+      "meaning": "True when the session that just ended wrote the note: the present label. Otherwise the note is stale or the writer is unknown.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+        "line": 292,
+        "text": "            let by_previous ="
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 289,
+          "end": 318
+        }
+      ]
+    },
+    {
+      "id": "GetCoordinatorHandoff",
+      "name": "GetCoordinatorHandoff",
+      "value": "Coordinator-only read request",
+      "meaning": "Reads the note. Refused to workers when the worker access check is on.",
+      "definition": {
+        "path": "tools/boss/protocol/src/wire.rs",
+        "line": 800,
+        "text": "    GetCoordinatorHandoff,"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/worker-policy/src/policy.rs",
+          "start": 435,
+          "end": 436
+        }
+      ]
+    },
+    {
+      "id": "SetCoordinatorHandoff",
+      "name": "SetCoordinatorHandoff",
+      "value": "Coordinator-only replacement request",
+      "meaning": "Replaces the note. Refused to workers when the worker access check is on.",
+      "definition": {
+        "path": "tools/boss/protocol/src/wire.rs",
+        "line": 2193,
+        "text": "    SetCoordinatorHandoff {"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/worker-policy/src/policy.rs",
+          "start": 442,
+          "end": 446
+        }
+      ]
+    },
+    {
+      "id": "coordinator",
+      "name": "coordinator",
+      "value": "Returns a coordinator-only denial",
+      "meaning": "The existing coordinator-only refusal for worker connections.",
+      "definition": {
+        "path": "tools/boss/engine/worker-policy/src/policy.rs",
+        "line": 113,
+        "text": "fn coordinator(verb: String) -> WorkerVerbDecision {"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 187,
+          "end": 202
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_handoff.rs",
+          "start": 207,
+          "end": 224
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 843,
+          "end": 852
+        },
+        {
+          "path": "tools/boss/engine/worker-policy/src/policy.rs",
+          "start": 113,
+          "end": 115
+        },
+        {
+          "path": "tools/boss/engine/worker-policy/src/policy.rs",
+          "start": 442,
+          "end": 446
+        }
+      ]
+    },
+    {
+      "id": "ensure_for_attach",
+      "name": "ensure_for_attach",
+      "value": "Adopt a live conversation or start a fresh one",
+      "meaning": "Adopts the running coordinator session or starts a new one. Here the fake process is dead, so it starts a new one.",
+      "definition": {
+        "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+        "line": 95,
+        "text": "pub(crate) async fn ensure_for_attach(spawn: &CoordinatorSpawn<'_>) -> Result<CoordinatorTmuxRecord> {"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tmux.rs",
+          "start": 2139,
+          "end": 2159
+        }
+      ]
+    }
+  ]
+}

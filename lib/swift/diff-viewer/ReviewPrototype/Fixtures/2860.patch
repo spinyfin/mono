@@ -1,0 +1,2785 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index ead998c6e7..9252870d76 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -46,6 +46,10 @@ root-cause rule as the section below.
+ - Crash watchdog (why an abort always kills the app, and
+   `BOSS_CRASH_WATCHDOG_SECONDS`):
+   [`tools/boss/docs/crash-watchdog.md`](tools/boss/docs/crash-watchdog.md)
++- Coordinator session handoff (what the outgoing coordinator session
++  writes, how the incoming one is briefed, and the three states it can
++  report):
++  [`tools/boss/docs/coordinator-session-handoff.md`](tools/boss/docs/coordinator-session-handoff.md)
+ - Operator runbooks:
+   [`tools/boss/docs/runbooks/`](tools/boss/docs/runbooks/)
+ 
+diff --git a/tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift b/tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift
+index 7aced78a54..bbad416b9c 100644
+--- a/tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift
++++ b/tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift
+@@ -198,11 +198,21 @@ private let bossBaselinePermissionsAllow: [String] = [
+ /// narrow: no `boss project delete`, and no blanket `boss *` wildcard here — that
+ /// would pre-clear the classifier for destructive verbs this list isn't meant to
+ /// cover.
++///
++/// `boss handoff write` / `show` are the coordinator session handoff (see
++/// "Session handoff" in the prompt). The write replaces a coordinator-private
++/// note and is itself the undo (write again); it must never stall on a
++/// classifier prompt nobody is watching, because the whole point is that it
++/// runs unattended, at the moment the operator states a fact — before a restart
++/// that gives no warning.
+ private let bossAutoModeAllow: [String] = [
+     "Bash(boss task delete *)",
+     "Bash(boss task restore *)",
+     "Bash(boss task update *)",
+     "Bash(boss chore update *)",
++    "Bash(boss handoff write *)",
++    "Bash(boss handoff show)",
++    "Bash(boss handoff show *)",
+ ]
+ 
+ /// Writes the Boss coordinator session's `.claude/settings.local.json`. Merges the
+@@ -427,6 +437,32 @@ private func bossSystemPrompt(directDeveloperMode: Bool) -> String {
+ 
+     The prompt source is a Swift string literal in `spinyfin/mono` (grep for `bossSystemPrompt`; currently `tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift`). Name it in the chore, and say to edit that source — not the runtime `CLAUDE.md` the app rewrites into this directory on every start.
+ 
++    ## Session handoff (what survives your own restart)
++
++    Your session can end without warning: a Claude Code update, an app restart, a crash, or the engine's restart ceiling replaces you with a fresh session that has none of your context. The engine launches that session with a **handoff brief** as its first prompt, built from the handoff *you* wrote — the engine never synthesizes one from logs. If you never wrote one, the next session is told loudly that nothing was handed off, and the operator has to repeat everything they told you (this has happened: a session filed a chore against a host the operator had already said was shut down, and briefed an agent on tmux state the operator had already reversed).
++
++    **Write it with `boss handoff write`**, from stdin with a heredoc (no scratch file, no Write tool):
++
++    ```sh
++    boss handoff write - <<'HANDOFF'
++    ## World state (operator-stated; timestamp each)
++    - 2026-09-02 19:22 PDT: greyarea CI host is shut down; its disk was raised to 2G. Do not attribute new failures to it.
++    - 2026-09-02 19:13 PDT: zoologist, diziet, empiricist are back up after the power outage.
++    ## Decisions
++    - tmux worker hosting is re-enabled (operator re-enabled it; it was disabled 2026-08-28).
++    ## Open threads
++    - Missing release: waiting on the Buildkite release build to finish; nothing filed yet.
++    ## Do not
++    - Do not file chores about greyarea disk exhaustion; the host is down by choice.
++    HANDOFF
++    ```
++
++    **When to refresh it (rolling, never shutdown-only):** rewrite the whole handoff, in the same turn, whenever the operator states a fact that changes the world (a host taken down or brought back, a flag or setting flipped, dispatch paused or resumed, something re-enabled), makes a decision, or tells you not to do something; also when an open thread starts or resolves, and before acknowledging any request to restart, update, or reset you. Each write replaces the previous one, so carry forward what is still true and drop what is not. A shutdown-time write alone is useless — the events that end you give no warning.
++
++    **What goes in it:** small and high-value. Operator-stated facts with the time they were stated; decisions; open threads (what you are waiting on, with ids); explicit prohibitions. Not a transcript, not status you can re-read from the engine, not memory-store content. The engine caps it at 16 KiB and rejects blank bodies.
++
++    **On your first turn after a restart** the brief tells you one of: present (written by the session that just ended), stale (left by an earlier session — the one that just ended never wrote one), missing (no session ever wrote one), or unreadable. State which in your first reply, treat every fact in it as "as of when it was written", confirm before acting on any of it, then write a fresh handoff so the next session is handed *your* knowledge. `boss handoff show` re-reads the stored handoff at any time (after context compaction, for instance); "no handoff is stored" and "stored but unreadable" are different answers and it distinguishes them.
++
+     ## Take-the-conn (break-glass, per-ask)
+ 
+     Trigger phrases (any activates it for the current ask):
+diff --git a/tools/boss/cli/src/commands.rs b/tools/boss/cli/src/commands.rs
+index 6272a910a9..a425985109 100644
+--- a/tools/boss/cli/src/commands.rs
++++ b/tools/boss/cli/src/commands.rs
+@@ -186,6 +186,18 @@ pub(crate) enum Commands {
+         #[command(subcommand)]
+         command: PrCommand,
+     },
++    /// The coordinator session handoff: the short brief the outgoing
++    /// coordinator session writes so the next one — after a Claude Code
++    /// update, app restart, crash, or the engine's restart ceiling — does
++    /// not start with zero knowledge of what the operator said. The
++    /// engine hands the stored handoff to every fresh coordinator session
++    /// as its first prompt; it never synthesizes one. Coordinator-only.
++    ///
++    /// See `tools/boss/docs/coordinator-session-handoff.md`.
++    Handoff {
++        #[command(subcommand)]
++        command: crate::handoff::HandoffCommand,
++    },
+     Engine {
+         #[command(subcommand)]
+         command: EngineCommand,
+diff --git a/tools/boss/cli/src/handoff.rs b/tools/boss/cli/src/handoff.rs
+new file mode 100644
+index 0000000000..7a7393e96b
+--- /dev/null
++++ b/tools/boss/cli/src/handoff.rs
+@@ -0,0 +1,117 @@
++//! `boss handoff write` / `boss handoff show` — the coordinator session
++//! handoff.
++//!
++//! The outgoing coordinator session writes a short brief (operator-stated
++//! facts that changed the world, decisions, open threads, prohibitions);
++//! the engine stores it as coordinator-private state and hands it to the
++//! next fresh coordinator session as that session's first prompt. `show`
++//! reads it back at any time (after context compaction, say). Design:
++//! `tools/boss/docs/coordinator-session-handoff.md`.
++
++use boss_protocol::{CoordinatorHandoffView, FrontendEvent, FrontendRequest};
++use clap::{Args, Subcommand};
++
++use crate::{CliError, RunContext, connect_for_work, print_entity, unexpected_event};
++
++#[derive(Debug, Subcommand)]
++pub(crate) enum HandoffCommand {
++    /// Replace the stored handoff with the contents of FILE (`-` reads
++    /// stdin, so a heredoc works with no scratch file). The engine stamps
++    /// the write with the time and the live coordinator session, which is
++    /// how the next session judges staleness. Each write replaces the
++    /// whole handoff: carry forward what is still true. Blank bodies and
++    /// bodies over the engine's cap (16 KiB) are rejected — a handoff is
++    /// a brief of operator-stated facts, decisions, open threads, and
++    /// prohibitions, not a transcript.
++    Write(HandoffWriteArgs),
++    /// Print the stored handoff with when it was written, how old it is,
++    /// and whether the current coordinator session wrote it. Says
++    /// explicitly when none has ever been written; a stored-but-unreadable
++    /// handoff is an error, never an empty result.
++    Show,
++}
++
++#[derive(Debug, Clone, Args)]
++pub(crate) struct HandoffWriteArgs {
++    /// Path to the handoff text, or `-` to read it from stdin.
++    pub(crate) file: String,
++}
++
++pub(crate) async fn run_handoff_command(command: HandoffCommand, ctx: &RunContext) -> Result<(), CliError> {
++    match command {
++        HandoffCommand::Write(args) => run_write(ctx, args).await,
++        HandoffCommand::Show => run_show(ctx).await,
++    }
++}
++
++fn read_body(file: &str) -> Result<String, CliError> {
++    if file == "-" {
++        let mut body = String::new();
++        std::io::Read::read_to_string(&mut std::io::stdin(), &mut body)
++            .map_err(|e| CliError::internal(anyhow::anyhow!("read stdin: {e}")))?;
++        return Ok(body);
++    }
++    std::fs::read_to_string(file).map_err(|e| CliError::usage(format!("cannot read handoff file {file}: {e}")))
++}
++
++async fn run_write(ctx: &RunContext, args: HandoffWriteArgs) -> Result<(), CliError> {
++    let body = read_body(&args.file)?;
++    let mut client = connect_for_work(ctx).await?;
++    let handoff: CoordinatorHandoffView = rpc_call!(
++        client,
++        FrontendRequest::SetCoordinatorHandoff { body },
++        "handoff write",
++        FrontendEvent::CoordinatorHandoffSet { handoff } => handoff,
++    )?;
++    print_entity(ctx, &handoff, || {
++        println!(
++            "Coordinator handoff written: {} bytes at {}.",
++            handoff.body.len(),
++            handoff.written_at_iso8601
++        );
++        if !handoff.written_by_current_session {
++            println!(
++                "note: the engine has no live coordinator session on record, so this handoff is not attributed \
++                 to one; the next coordinator session will see it as written by an unknown session."
++            );
++        }
++    })
++}
++
++async fn run_show(ctx: &RunContext) -> Result<(), CliError> {
++    let mut client = connect_for_work(ctx).await?;
++    let handoff: Option<CoordinatorHandoffView> = rpc_call!(
++        client,
++        FrontendRequest::GetCoordinatorHandoff,
++        "handoff show",
++        FrontendEvent::CoordinatorHandoffResult { handoff } => handoff,
++    )?;
++    print_entity(ctx, &serde_json::json!({ "handoff": handoff }), || match &handoff {
++        None => println!(
++            "No coordinator handoff is stored: no coordinator session has ever written one. \
++             Write one with `boss handoff write -` (stdin) or `boss handoff write <file>`."
++        ),
++        Some(handoff) => {
++            let writer = if handoff.written_by_current_session {
++                "this coordinator session".to_owned()
++            } else if handoff.writer_spawn_token.is_empty() {
++                "an unknown session (no coordinator was on record at write time)".to_owned()
++            } else {
++                format!(
++                    "an EARLIER coordinator session (spawn token {}); nothing said to the current session is in it",
++                    handoff.writer_spawn_token
++                )
++            };
++            let age = boss_engine_utils::iso8601::format_elapsed_ago(
++                handoff.written_at,
++                handoff.written_at + handoff.age_secs,
++            )
++            .unwrap_or_else(|| handoff.written_at_iso8601.clone());
++            let written =
++                crate::time_fmt::format_epoch(handoff.written_at, &crate::time_fmt::resolve_display_tz(false));
++            println!("Written: {written} ({age}) by {writer}");
++            println!("---");
++            println!("{}", handoff.body);
++        }
++    })
++}
+diff --git a/tools/boss/cli/src/main.rs b/tools/boss/cli/src/main.rs
+index ef27a1d0a1..2d47b2fb0d 100644
+--- a/tools/boss/cli/src/main.rs
++++ b/tools/boss/cli/src/main.rs
+@@ -102,6 +102,7 @@ mod data;
+ mod decision_commands;
+ mod dependency_filter_args;
+ mod engine_cmds;
++mod handoff;
+ mod output;
+ mod project_create_args;
+ mod status_args;
+@@ -301,6 +302,10 @@ pub(crate) async fn run_cli(cli: Cli) -> Result<(), CliError> {
+             let ctx = RunContext::from_flags(&cli.global)?;
+             pr::run_pr_command(command, &ctx).await
+         }
++        Commands::Handoff { command } => {
++            let ctx = RunContext::from_flags(&cli.global)?;
++            handoff::run_handoff_command(command, &ctx).await
++        }
+         Commands::Engine { command } => {
+             let ctx = RunContext::from_flags(&cli.global)?;
+             run_engine_command(command, &ctx).await
+diff --git a/tools/boss/docs/coordinator-session-handoff.md b/tools/boss/docs/coordinator-session-handoff.md
+new file mode 100644
+index 0000000000..5a5c7dcc92
+--- /dev/null
++++ b/tools/boss/docs/coordinator-session-handoff.md
+@@ -0,0 +1,101 @@
++# Coordinator session handoff
++
++When the coordinator session restarts, the incoming session starts with none of what the operator told the outgoing one. This document describes the handoff that closes that gap: what the outgoing session writes, where it lives, how the incoming session is briefed, and what an operator should expect to see.
++
++## The problem it solves
++
++The coordinator is a single long-lived Claude Code session. It is replaced by a fresh one when:
++
++- a Claude Code update ends the `claude` process (or the operator resets the coordinator to pick the update up),
++- the app or engine restarts in a way that loses the tmux session,
++- the `claude` process crashes or exits,
++- the engine's coordinator restart supervisor recreates it after a failure streak.
++
++None of these give the outgoing session a chance to run anything. Everything the operator said in it — "I've taken greyarea down", "I re-enabled tmux", "don't file chores about X" — is gone, and the next session acts on stale evidence until the operator notices and repeats themselves. The incident that motivated this: a session filed a chore against a CI host the operator had shut down 40 minutes earlier, then briefed an investigation agent on tmux state the operator had already reversed.
++
++## Design
++
++### What triggers the write: a rolling handoff, refreshed at boundaries
++
++A shutdown-time write is the wrong design here, because the cases above kill the session with no chance to run one — a shutdown-only write would silently produce nothing in exactly the case that matters.
++
++Instead the coordinator keeps a **rolling handoff** and rewrites it at natural boundaries: whenever the operator states a fact that changes the world (a host taken down or brought back, a flag or setting flipped, dispatch paused or resumed), makes a decision, or says not to do something; when an open thread starts or resolves; and before acknowledging a request to restart, update, or reset it. Each write replaces the whole handoff, carrying forward what is still true. The "Session handoff" section of the coordinator prompt (`bossSystemPrompt` in `tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift`) is what binds the coordinator to this.
++
++The handoff is written by the coordinator session itself. The engine never synthesizes one from logs or transcripts.
++
++### Where it lives
++
++One JSON value in the `metadata` table of the engine's own database, under the key `coordinator.handoff`:
++
++```json
++{ "body": "...", "written_at": 1756800000, "writer_spawn_token": "…" }
++```
++
++`written_at` is Unix epoch seconds; `writer_spawn_token` is the spawn token of the coordinator record that was live when the write happened. This is coordinator-private state — it never enters a repo — and it is engine-owned, so it survives app restarts and is reachable only through the engine's RPC surface (`boss handoff …`), never by reading the database.
++
++Alongside it, the coordinator record now stamps `coordinator.tmux_spawned_at` (when the current session started). That is what lets the brief say whether the session that just ended wrote anything after it started.
++
++### How the incoming session consumes it
++
++Every _fresh_ coordinator session is launched with a **session-start brief** as `claude`'s positional initial prompt — the same mechanism worker panes use for their initial prompt. The engine composes the brief in `start_new` (`tools/boss/engine/core/src/coordinator_tmux.rs`, `prepare_session_start_brief`), writes it to `.claude/handoff-brief.txt` in the coordinator session directory, and launches:
++
++```
++exec claude --model <model> --permission-mode auto "$(cat '<session dir>/.claude/handoff-brief.txt')"
++```
++
++So the incoming session reads the handoff on its very first turn, before the operator types anything, with no pane injection to time and no dependence on the model choosing to open a file. If the brief file cannot be written, the engine launches with a short inline notice instead (naming the error and pointing at `boss handoff show`), never a bare session.
++
++An _adopted_ session — the engine restarted but the coordinator's tmux session and `claude` process survived — keeps its own context and receives no brief. That path is the existing prompt-change nudge (`maybe_nudge_prompt_change` in the same file), which re-reads the rendered `CLAUDE.md` when its content changed across the restart. The two mechanisms are complementary and share the coordinator lifecycle code; neither replaces the other.
++
++The brief also carries **why** the previous session ended (tmux session missing, `claude` process exited, operator reset, model change, or first creation), rendered from `CoordinatorStartReason`.
++
++### The states the brief reports
++
++The brief opens with exactly one of these, and the incoming session is instructed to state which applies in its first reply:
++
++| State                            | Meaning                                                                                                                                       | What the session is told to do                                                                      |
++| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
++| **HANDOFF PRESENT**              | The session that just ended wrote it (its spawn token matches the writer), written _N_ ago.                                                   | Summarize it; treat every fact as "as of when it was written"; confirm before acting.               |
++| **HANDOFF STALE**                | A handoff exists, but it was written by an _earlier_ session; the one that just ended never wrote one (abrupt kill before its first refresh). | Say so; ask the operator what changed since the handoff's timestamp before relying on any of it.    |
++| **NO HANDOFF AVAILABLE**         | No session has ever written one, and a previous session existed.                                                                              | Say so explicitly — this is _not_ "nothing to hand off" — and ask the operator what it should know. |
++| **NO HANDOFF: none is expected** | First coordinator session on this engine; there is no previous session.                                                                       | Nothing; not an alarm.                                                                              |
++| **HANDOFF UNREADABLE**           | A value is stored but the engine could not decode it.                                                                                         | Treat as missing _and_ tell the operator the stored handoff is corrupt so it can be investigated.   |
++
++"Missing" and "unreadable" are distinct states on purpose (`HandoffState` in `tools/boss/engine/core/src/coordinator_handoff.rs`); the engine never collapses a read failure into an empty success, and `boss handoff show` returns an error, not an empty result, for the unreadable case.
++
++Staleness is always visible: the brief prints the absolute UTC timestamp and the elapsed time for both the handoff and the previous session's start, so "written four minutes ago by the session that just ended" and "written three days ago by some earlier session" read differently.
++
++### What goes in it
++
++Small and high-value. Operator-stated facts that changed the world, each with the time it was stated; decisions; open threads with ids; explicit prohibitions. Not a transcript replay, not status the session can re-read from the engine, not coordinator memory-store content. The engine enforces a 16 KiB cap and rejects blank bodies (`validate_handoff_body`).
++
++### Transcript fallback
++
++Prior sessions' Claude Code transcripts exist on disk under `~/.claude/projects/<encoded session dir>/*.jsonl`. When that directory exists, the brief names it as a **last resort** only: grepping transcripts is slow, unreliable, and only helps when someone already suspects the session is stale. The handoff is the proactive path; the transcript is not a substitute for it.
++
++## CLI
++
++```sh
++# Coordinator: rewrite the handoff (stdin, heredoc-friendly).
++boss handoff write - <<'HANDOFF'
++## World state (operator-stated; timestamp each)
++- 2026-09-02 19:22 PDT: greyarea CI host is shut down. Do not attribute new failures to it.
++## Do not
++- Do not file chores about greyarea disk exhaustion.
++HANDOFF
++
++# Coordinator: read it back (age, writer, body).
++boss handoff show
++boss handoff show --json
++```
++
++`write` and `show` are coordinator-only at the worker-tier gate: a cube worker calling either gets a `CoordinatorOnly` denial.
++
++## Forensics
++
++Two `engine-audit.log` events (see [forensic-surfaces.md](forensic-surfaces.md)):
++
++- `coordinator_handoff_written` — every successful write: byte count, writer spawn token, `written_at`.
++- `coordinator_handoff_brief` — every fresh coordinator launch: `outcome` (`present` / `missing` / `unreadable`, or `brief_unwritable` when the file could not be written), `start_reason`, the previous session's spawn token and start time, and whether the handoff was written by that previous session.
++
++Together they answer "was a handoff available when session X started, and who wrote it?" without opening the database.
+diff --git a/tools/boss/engine/core/src/app.rs b/tools/boss/engine/core/src/app.rs
+index d5de7b22b5..8c557b4c25 100644
+--- a/tools/boss/engine/core/src/app.rs
++++ b/tools/boss/engine/core/src/app.rs
+@@ -81,6 +81,7 @@ mod ci_remediation;
+ mod comments;
+ mod conflict_resolution;
+ mod context;
++mod coordinator_handoff;
+ mod cost;
+ mod decisions;
+ mod dependencies;
+@@ -2673,6 +2674,9 @@ async fn handle_frontend_connection(
+             r @ FrontendRequest::GetConflictResolution { .. } => {
+                 conflict_resolution::handle_get_conflict_resolution(ctx, r).await
+             }
++            r @ FrontendRequest::GetCoordinatorHandoff => {
++                coordinator_handoff::handle_get_coordinator_handoff(ctx, r).await
++            }
+             r @ FrontendRequest::GetCostWindowReport { .. } => cost::handle_get_cost_window_report(ctx, r).await,
+             r @ FrontendRequest::GetDecision { .. } => decisions::handle_get_decision(ctx, r).await,
+             r @ FrontendRequest::GetDispatchConcurrency => engine_meta::handle_get_dispatch_concurrency(ctx, r).await,
+@@ -2850,6 +2854,9 @@ async fn handle_frontend_connection(
+             r @ FrontendRequest::SetProductExternalTracker { .. } => {
+                 external_tracker::handle_set_product_external_tracker(ctx, r).await
+             }
++            r @ FrontendRequest::SetCoordinatorHandoff { .. } => {
++                coordinator_handoff::handle_set_coordinator_handoff(ctx, r).await
++            }
+             r @ FrontendRequest::SetProjectDesignDoc { .. } => projects::handle_set_project_design_doc(ctx, r).await,
+             r @ FrontendRequest::SetSetting { .. } => engine_meta::handle_set_setting(ctx, r).await,
+             r @ FrontendRequest::SetTaskDocPointer { .. } => work_items::handle_set_task_doc_pointer(ctx, r).await,
+diff --git a/tools/boss/engine/core/src/app/coordinator_handoff.rs b/tools/boss/engine/core/src/app/coordinator_handoff.rs
+new file mode 100644
+index 0000000000..ee56437184
+--- /dev/null
++++ b/tools/boss/engine/core/src/app/coordinator_handoff.rs
+@@ -0,0 +1,130 @@
++//! `FrontendRequest::GetCoordinatorHandoff` / `SetCoordinatorHandoff`
++//! handlers — `boss handoff show` / `boss handoff write`.
++//!
++//! The coordinator session handoff is the short brief the outgoing
++//! coordinator session writes so the next one does not start with zero
++//! knowledge of what the operator said; see [`crate::coordinator_handoff`]
++//! for the storage, state, and delivery design. These handlers are the
++//! write path (the coordinator itself, via the CLI) and the read-back path
++//! (`show`, e.g. after context compaction).
++//!
++//! Both are coordinator-only at the worker-tier gate
++//! (`boss_worker_policy::worker_verb_decision`); nothing here is
++//! peer-attributed beyond that.
++
++use super::*;
++
++use crate::coordinator_handoff::{HandoffState, handoff_view, validate_handoff_body};
++
++/// Spawn token of the coordinator record that is live now, for stamping
++/// a write and for judging `written_by_current_session` on a read.
++fn current_spawn_token(work_db: &WorkDb) -> Result<Option<String>, String> {
++    work_db
++        .coordinator_tmux_record()
++        .map(|record| record.map(|record| record.spawn_token))
++        .map_err(|err| format!("failed to read the coordinator record: {err:#}"))
++}
++
++pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendRequest) {
++    let Dispatch {
++        work_db,
++        sink,
++        request_id,
++        ..
++    } = ctx;
++    let FrontendRequest::GetCoordinatorHandoff = req else {
++        unreachable!()
++    };
++    let current = match current_spawn_token(&work_db) {
++        Ok(current) => current,
++        Err(message) => {
++            tracing::error!(%message, "get_coordinator_handoff failed");
++            return send_work_error(&sink, &request_id, message);
++        }
++    };
++    match work_db.coordinator_handoff_state() {
++        HandoffState::Missing => {
++            send_response(
++                &sink,
++                &request_id,
++                FrontendEvent::CoordinatorHandoffResult { handoff: None },
++            );
++        }
++        HandoffState::Present(handoff) => {
++            let now = boss_engine_utils::epoch_time::now_epoch_secs();
++            send_response(
++                &sink,
++                &request_id,
++                FrontendEvent::CoordinatorHandoffResult {
++                    handoff: Some(handoff_view(&handoff, current.as_deref(), now)),
++                },
++            );
++        }
++        HandoffState::Unreadable(reason) => {
++            // Deliberately an error, not an empty success: "stored but
++            // unreadable" must never read as "nothing was handed off".
++            tracing::error!(%reason, "get_coordinator_handoff: stored handoff is unreadable");
++            send_work_error(&sink, &request_id, reason);
++        }
++    }
++}
++
++pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendRequest) {
++    let Dispatch {
++        work_db,
++        sink,
++        request_id,
++        ..
++    } = ctx;
++    let FrontendRequest::SetCoordinatorHandoff { body } = req else {
++        unreachable!()
++    };
++    let body = match validate_handoff_body(&body) {
++        Ok(body) => body,
++        Err(message) => {
++            tracing::warn!(%message, "set_coordinator_handoff rejected");
++            return send_work_error(&sink, &request_id, message);
++        }
++    };
++    let current = match current_spawn_token(&work_db) {
++        Ok(current) => current,
++        Err(message) => {
++            tracing::error!(%message, "set_coordinator_handoff failed");
++            return send_work_error(&sink, &request_id, message);
++        }
++    };
++    let now = boss_engine_utils::epoch_time::now_epoch_secs();
++    let writer = current.as_deref().unwrap_or_default();
++    match work_db.set_coordinator_handoff(&body, writer, now) {
++        Ok(handoff) => {
++            crate::audit::record_event(
++                "coordinator_handoff_written",
++                &serde_json::json!({
++                    "bytes": handoff.body.len(),
++                    "writer_spawn_token": handoff.writer_spawn_token,
++                    "written_at": handoff.written_at,
++                }),
++            );
++            tracing::info!(
++                bytes = handoff.body.len(),
++                writer_spawn_token = %handoff.writer_spawn_token,
++                "coordinator handoff written"
++            );
++            send_response(
++                &sink,
++                &request_id,
++                FrontendEvent::CoordinatorHandoffSet {
++                    handoff: handoff_view(&handoff, current.as_deref(), now),
++                },
++            );
++        }
++        Err(err) => {
++            tracing::error!(?err, "set_coordinator_handoff failed to persist");
++            send_work_error(
++                &sink,
++                &request_id,
++                format!("failed to persist coordinator handoff: {err:#}"),
++            );
++        }
++    }
++}
+diff --git a/tools/boss/engine/core/src/app/server.rs b/tools/boss/engine/core/src/app/server.rs
+index 271bfecbd1..25600921aa 100644
+--- a/tools/boss/engine/core/src/app/server.rs
++++ b/tools/boss/engine/core/src/app/server.rs
+@@ -581,14 +581,14 @@ pub async fn serve_with_merge_probe(
+                     .clone();
+                 let restart = match working_directory {
+                     Some(working_directory) => Some(
+-                        crate::coordinator_tmux::restart_if_dead(
+-                            coordinator_supervisor_state.work_db.as_ref(),
+-                            &active_tmux,
+-                            &tmux,
+-                            &coordinator_supervisor_state.coordinator_model,
+-                            &working_directory,
+-                            &crate::coordinator_tmux::RealClaudeVersionProbe,
+-                        )
++                        crate::coordinator_tmux::restart_if_dead(&crate::coordinator_tmux::CoordinatorSpawn {
++                            work_db: coordinator_supervisor_state.work_db.as_ref(),
++                            tmux: &active_tmux,
++                            create_tmux: &tmux,
++                            model: &coordinator_supervisor_state.coordinator_model,
++                            working_directory: &working_directory,
++                            version_probe: &crate::coordinator_tmux::RealClaudeVersionProbe,
++                        })
+                         .await,
+                     ),
+                     None => None,
+diff --git a/tools/boss/engine/core/src/app/sessions.rs b/tools/boss/engine/core/src/app/sessions.rs
+index b689fdcc5b..3caf8554e9 100644
+--- a/tools/boss/engine/core/src/app/sessions.rs
++++ b/tools/boss/engine/core/src/app/sessions.rs
+@@ -219,14 +219,14 @@ async fn attach_coordinator_to_registered_app(server_state: Arc<ServerState>) {
+         let active_tmux = crate::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref())
+             .await
+             .clone();
+-        let record = match crate::coordinator_tmux::ensure_for_attach(
+-            server_state.work_db.as_ref(),
+-            &active_tmux,
+-            &tmux,
+-            &server_state.coordinator_model,
+-            &working_directory,
+-            &crate::coordinator_tmux::RealClaudeVersionProbe,
+-        )
++        let record = match crate::coordinator_tmux::ensure_for_attach(&crate::coordinator_tmux::CoordinatorSpawn {
++            work_db: server_state.work_db.as_ref(),
++            tmux: &active_tmux,
++            create_tmux: &tmux,
++            model: &server_state.coordinator_model,
++            working_directory: &working_directory,
++            version_probe: &crate::coordinator_tmux::RealClaudeVersionProbe,
++        })
+         .await
+         {
+             Ok(state) => state,
+@@ -434,6 +434,7 @@ mod update_available_tests {
+             spawn_state: "created".to_owned(),
+             model: "opus".to_owned(),
+             launched_claude_version: Some(version.to_owned()),
++            spawned_at: None,
+         }
+     }
+ 
+@@ -617,14 +618,16 @@ pub(super) async fn handle_recreate_coordinator(ctx: Dispatch, req: FrontendRequ
+         let _guard = server_state.coordinator_tmux_lock.lock().await;
+         let active_tmux = crate::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref()).await;
+         crate::coordinator_tmux::recreate_after_confirmation(
+-            server_state.work_db.as_ref(),
+-            active_tmux,
+-            &tmux,
+-            &server_state.coordinator_model,
++            &crate::coordinator_tmux::CoordinatorSpawn {
++                work_db: server_state.work_db.as_ref(),
++                tmux: active_tmux,
++                create_tmux: &tmux,
++                model: &server_state.coordinator_model,
++                working_directory: &working_directory,
++                version_probe: &crate::coordinator_tmux::RealClaudeVersionProbe,
++            },
+             &expected_spawn_token,
+-            &working_directory,
+             reason,
+-            &crate::coordinator_tmux::RealClaudeVersionProbe,
+         )
+         .await
+     };
+diff --git a/tools/boss/engine/core/src/app/tests.rs b/tools/boss/engine/core/src/app/tests.rs
+index f3e9689b61..894fb7eb77 100644
+--- a/tools/boss/engine/core/src/app/tests.rs
++++ b/tools/boss/engine/core/src/app/tests.rs
+@@ -277,6 +277,7 @@ mod app_channel;
+ mod attachments;
+ mod awaiting_input_status;
+ mod context;
++mod coordinator_handoff;
+ mod dispatch_pause;
+ mod driver_start_signal;
+ mod engine_health_report;
+diff --git a/tools/boss/engine/core/src/app/tests/coordinator_handoff.rs b/tools/boss/engine/core/src/app/tests/coordinator_handoff.rs
+new file mode 100644
+index 0000000000..292e7d98b2
+--- /dev/null
++++ b/tools/boss/engine/core/src/app/tests/coordinator_handoff.rs
+@@ -0,0 +1,147 @@
++// Behaviour tests for `FrontendRequest::GetCoordinatorHandoff` /
++// `SetCoordinatorHandoff` — `boss handoff show` / `boss handoff write`,
++// dispatched into `app::coordinator_handoff`.
++
++use boss_protocol::CoordinatorHandoffView;
++
++use super::*;
++use crate::app::coordinator_handoff;
++use crate::coordinator_handoff::{HANDOFF_METADATA_KEY, MAX_HANDOFF_BYTES};
++
++fn server_state() -> (Arc<ServerState>, tempfile::TempDir) {
++    let temp = tempfile::tempdir().unwrap();
++    let cfg = Arc::new(RuntimeConfig::from_parts(
++        crate::config::WorkConfig::builder()
++            .cwd(temp.path().to_path_buf())
++            .db_path(temp.path().join("state.db"))
++            .build(),
++        None,
++    ));
++    let state = ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, None, None, None, None).unwrap();
++    (state, temp)
++}
++
++fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
++    Dispatch::builder()
++        .server_state(state.clone())
++        .work_db(state.work_db.clone())
++        .sink(sink.clone())
++        .session_id("session-test")
++        .request_id("req-1")
++        .recv_instant(std::time::Instant::now())
++        .decode_ms(0.0)
++        .build()
++}
++
++async fn sole_response(sink: &SessionSink) -> FrontendEvent {
++    sink.close();
++    let response = sink.next().await.expect("handler must send a response").payload;
++    assert!(sink.next().await.is_none(), "handler must send exactly one response");
++    response
++}
++
++async fn get(state: &Arc<ServerState>) -> FrontendEvent {
++    let sink = make_session_sink();
++    coordinator_handoff::handle_get_coordinator_handoff(dispatch(state, &sink), FrontendRequest::GetCoordinatorHandoff)
++        .await;
++    sole_response(&sink).await
++}
++
++async fn set(state: &Arc<ServerState>, body: &str) -> FrontendEvent {
++    let sink = make_session_sink();
++    coordinator_handoff::handle_set_coordinator_handoff(
++        dispatch(state, &sink),
++        FrontendRequest::SetCoordinatorHandoff { body: body.to_owned() },
++    )
++    .await;
++    sole_response(&sink).await
++}
++
++fn set_view(event: FrontendEvent) -> CoordinatorHandoffView {
++    match event {
++        FrontendEvent::CoordinatorHandoffSet { handoff } => handoff,
++        other => panic!("expected CoordinatorHandoffSet, got {other:?}"),
++    }
++}
++
++fn result_view(event: FrontendEvent) -> Option<CoordinatorHandoffView> {
++    match event {
++        FrontendEvent::CoordinatorHandoffResult { handoff } => handoff,
++        other => panic!("expected CoordinatorHandoffResult, got {other:?}"),
++    }
++}
++
++fn error_message(event: FrontendEvent) -> String {
++    match event {
++        FrontendEvent::WorkError { message } => message,
++        other => panic!("expected WorkError, got {other:?}"),
++    }
++}
++
++#[tokio::test]
++async fn nothing_stored_reads_back_as_an_explicit_none() {
++    let (state, _dir) = server_state();
++    assert_eq!(result_view(get(&state).await), None);
++}
++
++#[tokio::test]
++async fn write_then_read_round_trips_and_attributes_the_live_coordinator() {
++    let (state, _dir) = server_state();
++    state
++        .work_db
++        .record_coordinator_tmux_spawn_intent("boss-coordinator", "token-live", "opus", None)
++        .unwrap();
++
++    let written = set_view(set(&state, "  - greyarea is shut down\n- tmux re-enabled\n\n").await);
++    assert_eq!(
++        written.body, "- greyarea is shut down\n- tmux re-enabled",
++        "body must be trimmed"
++    );
++    assert_eq!(written.writer_spawn_token, "token-live");
++    assert!(written.written_by_current_session);
++    assert!(written.written_at > 0);
++    assert!(written.age_secs >= 0);
++
++    let read = result_view(get(&state).await).expect("a handoff was just written");
++    assert_eq!(read.body, written.body);
++    assert_eq!(read.written_at, written.written_at);
++    assert!(read.written_by_current_session);
++
++    // A later coordinator session sees the same handoff as not its own.
++    state
++        .work_db
++        .record_coordinator_tmux_spawn_intent("boss-coordinator", "token-next", "opus", None)
++        .unwrap();
++    let read = result_view(get(&state).await).unwrap();
++    assert!(!read.written_by_current_session);
++    assert_eq!(read.writer_spawn_token, "token-live");
++}
++
++#[tokio::test]
++async fn a_write_replaces_the_previous_handoff_wholesale() {
++    let (state, _dir) = server_state();
++    set_view(set(&state, "- first").await);
++    set_view(set(&state, "- second").await);
++    assert_eq!(result_view(get(&state).await).unwrap().body, "- second");
++}
++
++#[tokio::test]
++async fn blank_and_oversize_bodies_are_rejected_without_touching_the_store() {
++    let (state, _dir) = server_state();
++    set_view(set(&state, "- keep me").await);
++
++    let blank = error_message(set(&state, " \n\t").await);
++    assert!(blank.contains("empty"), "got: {blank}");
++    let big = error_message(set(&state, &"x".repeat(MAX_HANDOFF_BYTES + 1)).await);
++    assert!(big.contains(&MAX_HANDOFF_BYTES.to_string()), "got: {big}");
++
++    assert_eq!(result_view(get(&state).await).unwrap().body, "- keep me");
++}
++
++#[tokio::test]
++async fn an_unreadable_stored_handoff_is_an_error_not_an_empty_result() {
++    let (state, _dir) = server_state();
++    state.work_db.set_metadata(HANDOFF_METADATA_KEY, "{corrupt").unwrap();
++    let message = error_message(get(&state).await);
++    assert!(message.contains("not valid JSON"), "got: {message}");
++}
+diff --git a/tools/boss/engine/core/src/coordinator_handoff.rs b/tools/boss/engine/core/src/coordinator_handoff.rs
+new file mode 100644
+index 0000000000..0c082dfd6c
+--- /dev/null
++++ b/tools/boss/engine/core/src/coordinator_handoff.rs
+@@ -0,0 +1,594 @@
++//! Coordinator session handoff.
++//!
++//! When the coordinator session restarts — Claude Code update, app
++//! restart, crash, or the supervisor's restart ceiling — the incoming
++//! session starts with none of what the operator told the outgoing one.
++//! This module is the engine half of the fix:
++//!
++//! * **Storage.** The outgoing session writes a short handoff through
++//!   `boss handoff write` (`FrontendRequest::SetCoordinatorHandoff`).
++//!   The engine keeps it as one JSON value in the `metadata` table of its
++//!   own database — coordinator-private state, never in a repo — stamped
++//!   with the write time and the spawn token of the coordinator session
++//!   that was live when it was written. The engine never synthesizes a
++//!   handoff from logs or transcripts; the coordinator writes it.
++//!
++//! * **Delivery.** Every *fresh* coordinator session (`start_new` in
++//!   [`crate::coordinator_tmux`]) is launched with a session-start brief
++//!   as its initial prompt — the same mechanism worker sessions use for
++//!   their initial prompt — so the incoming session consumes the handoff
++//!   on its very first turn without anyone typing anything. An adopted
++//!   session (engine restart, coordinator survived) keeps its own context
++//!   and gets no brief; that path is the existing prompt-change nudge.
++//!
++//! * **Three distinct states, none silent.** [`HandoffState`] separates
++//!   "a handoff is present", "no session ever wrote one", and "one is
++//!   stored but cannot be read". The brief spells out which applies, and
++//!   for a present handoff, whether the session that just ended wrote it
++//!   or whether it is a leftover from an earlier session (an abrupt kill
++//!   before the outgoing session refreshed it). A missing or stale
++//!   handoff is reported as such, never passed off as "nothing to hand
++//!   off".
++//!
++//! Abrupt termination is handled on the writer side by policy, not by a
++//! shutdown hook: the coordinator prompt (`bossSystemPrompt` in
++//! `BossPaneModel.swift`) tells the session to refresh the handoff at
++//! natural boundaries — whenever the operator states a fact that changed
++//! the world, a decision, or a prohibition — so a handoff always exists
++//! as of the last such boundary, and the brief's writer/age stamps make
++//! any gap visible. See `tools/boss/docs/coordinator-session-handoff.md`.
++
++use std::path::{Path, PathBuf};
++
++use anyhow::{Context, Result};
++use boss_engine_utils::iso8601::{format_elapsed_ago, format_epoch_iso8601};
++use boss_protocol::{CoordinatorHandoffView, CoordinatorRecreateReason};
++use serde::{Deserialize, Serialize};
++
++use crate::work::{CoordinatorTmuxRecord, WorkDb};
++
++/// Metadata key holding the JSON-encoded [`CoordinatorHandoff`].
++pub(crate) const HANDOFF_METADATA_KEY: &str = "coordinator.handoff";
++
++/// Upper bound on a handoff body. A handoff is a brief — operator-stated
++/// facts, decisions, open threads, prohibitions — not a transcript
++/// replay; the cap is what keeps it that way when a session is tempted to
++/// dump everything it knows.
++pub(crate) const MAX_HANDOFF_BYTES: usize = 16 * 1024;
++
++/// Filename of the session-start brief, written under the coordinator
++/// session directory's `.claude/` (next to the app-managed
++/// `settings.local.json`) and handed to `claude` as its initial prompt.
++pub(crate) const START_BRIEF_FILENAME: &str = "handoff-brief.txt";
++
++/// The stored handoff record.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub(crate) struct CoordinatorHandoff {
++    pub(crate) body: String,
++    /// Unix epoch seconds.
++    pub(crate) written_at: i64,
++    /// Spawn token of the coordinator record that was live at write time.
++    /// Empty when no coordinator record existed (a handoff written from a
++    /// plain terminal before any coordinator ever ran).
++    pub(crate) writer_spawn_token: String,
++}
++
++/// What the engine found when it looked for a handoff. `Missing` and
++/// `Unreadable` are deliberately separate variants: "no session ever wrote
++/// one" and "one was written but the engine cannot read it back" call for
++/// different operator responses, and collapsing them would hide the
++/// second behind the first.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum HandoffState {
++    Present(CoordinatorHandoff),
++    Missing,
++    Unreadable(String),
++}
++
++impl HandoffState {
++    /// Short label for the engine-audit log.
++    pub(crate) fn audit_outcome(&self) -> &'static str {
++        match self {
++            Self::Present(_) => "present",
++            Self::Missing => "missing",
++            Self::Unreadable(_) => "unreadable",
++        }
++    }
++}
++
++/// Why a fresh coordinator session is being created. Rendered into the
++/// session-start brief so the incoming session can tell the operator what
++/// ended the previous one — a crash and an operator reset warrant
++/// different first replies.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum CoordinatorStartReason {
++    /// No coordinator record existed: the first session on this engine.
++    FirstCreation,
++    /// The recorded tmux session no longer exists (tmux server restart,
++    /// session killed, or a crash window between intent and creation).
++    SessionMissing,
++    /// The tmux session survived but its `claude` process exited — a
++    /// crash, `/exit`, or a Claude Code update that ended the process.
++    PaneDead,
++    /// An explicit UI-confirmed recreate (model mismatch or operator reset,
++    /// the latter also being how a `claude` update is picked up).
++    Recreate(CoordinatorRecreateReason),
++}
++
++impl CoordinatorStartReason {
++    fn describe(self) -> &'static str {
++        match self {
++            Self::FirstCreation => "this is the first coordinator session on this engine",
++            Self::SessionMissing => {
++                "the previous coordinator's tmux session no longer existed (tmux server restart, session \
++                 killed, or an engine crash mid-create)"
++            }
++            Self::PaneDead => {
++                "the previous coordinator's claude process exited (a crash, `/exit`, or a Claude Code update \
++                 ending the process) while its tmux session survived"
++            }
++            Self::Recreate(CoordinatorRecreateReason::ModelMismatch) => {
++                "the operator confirmed replacing the previous coordinator to change its model"
++            }
++            Self::Recreate(CoordinatorRecreateReason::OperatorReset) => {
++                "the operator explicitly reset the coordinator (typically to pick up a Claude Code update or \
++                 clear context)"
++            }
++        }
++    }
++
++    pub(crate) fn audit_label(self) -> &'static str {
++        match self {
++            Self::FirstCreation => "first_creation",
++            Self::SessionMissing => "session_missing",
++            Self::PaneDead => "pane_dead",
++            Self::Recreate(CoordinatorRecreateReason::ModelMismatch) => "recreate_model_mismatch",
++            Self::Recreate(CoordinatorRecreateReason::OperatorReset) => "recreate_operator_reset",
++        }
++    }
++}
++
++/// Identity of the coordinator session a fresh one replaces, captured
++/// from the metadata record *before* the new spawn intent overwrites it.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct PreviousSession {
++    pub(crate) spawn_token: String,
++    pub(crate) spawned_at: Option<i64>,
++}
++
++impl From<&CoordinatorTmuxRecord> for PreviousSession {
++    fn from(record: &CoordinatorTmuxRecord) -> Self {
++        Self {
++            spawn_token: record.spawn_token.clone(),
++            spawned_at: record.spawned_at,
++        }
++    }
++}
++
++impl WorkDb {
++    /// Read the stored handoff. Never errors: every failure mode is a
++    /// [`HandoffState`] variant so callers cannot accidentally treat a
++    /// read failure as "nothing stored".
++    pub(crate) fn coordinator_handoff_state(&self) -> HandoffState {
++        match self.get_metadata(HANDOFF_METADATA_KEY) {
++            Ok(None) => HandoffState::Missing,
++            Ok(Some(raw)) => match serde_json::from_str::<CoordinatorHandoff>(&raw) {
++                Ok(handoff) => HandoffState::Present(handoff),
++                Err(error) => {
++                    HandoffState::Unreadable(format!("stored coordinator handoff is not valid JSON: {error}"))
++                }
++            },
++            Err(error) => HandoffState::Unreadable(format!("could not read stored coordinator handoff: {error:#}")),
++        }
++    }
++
++    /// Replace the stored handoff. `body` must already have passed
++    /// [`validate_handoff_body`].
++    pub(crate) fn set_coordinator_handoff(
++        &self,
++        body: &str,
++        writer_spawn_token: &str,
++        now_epoch_secs: i64,
++    ) -> Result<CoordinatorHandoff> {
++        let handoff = CoordinatorHandoff {
++            body: body.to_owned(),
++            written_at: now_epoch_secs,
++            writer_spawn_token: writer_spawn_token.to_owned(),
++        };
++        let raw = serde_json::to_string(&handoff).context("encoding coordinator handoff")?;
++        self.set_metadata(HANDOFF_METADATA_KEY, &raw)
++            .context("persisting coordinator handoff")?;
++        Ok(handoff)
++    }
++}
++
++/// Normalize and bound a handoff body. Returns the trimmed body, or the
++/// operator-facing reason it was refused.
++pub(crate) fn validate_handoff_body(body: &str) -> std::result::Result<String, String> {
++    let trimmed = body.trim();
++    if trimmed.is_empty() {
++        return Err(
++            "coordinator handoff body is empty; write the operator-stated facts, decisions, open threads, \
++                    and prohibitions the next session must know (see \"Session handoff\" in the coordinator prompt)"
++                .to_owned(),
++        );
++    }
++    if trimmed.len() > MAX_HANDOFF_BYTES {
++        return Err(format!(
++            "coordinator handoff body is {} bytes; the cap is {MAX_HANDOFF_BYTES}. A handoff is a brief, not a \
++             transcript: keep operator-stated facts, decisions, open threads, and prohibitions; drop narrative",
++            trimmed.len()
++        ));
++    }
++    Ok(trimmed.to_owned())
++}
++
++/// Wire view of a stored handoff, judged against the coordinator record
++/// that is live *now*.
++pub(crate) fn handoff_view(
++    handoff: &CoordinatorHandoff,
++    current_spawn_token: Option<&str>,
++    now_epoch_secs: i64,
++) -> CoordinatorHandoffView {
++    CoordinatorHandoffView::builder()
++        .age_secs(now_epoch_secs.saturating_sub(handoff.written_at))
++        .body(handoff.body.clone())
++        .writer_spawn_token(handoff.writer_spawn_token.clone())
++        .written_at(handoff.written_at)
++        .written_at_iso8601(format_epoch_iso8601(handoff.written_at))
++        .written_by_current_session(
++            !handoff.writer_spawn_token.is_empty() && current_spawn_token == Some(handoff.writer_spawn_token.as_str()),
++        )
++        .build()
++}
++
++/// Everything [`compose_start_brief`] needs; kept as a struct so the
++/// composer stays pure and directly testable.
++pub(crate) struct StartBriefInputs<'a> {
++    pub(crate) state: &'a HandoffState,
++    pub(crate) previous: Option<&'a PreviousSession>,
++    pub(crate) reason: CoordinatorStartReason,
++    pub(crate) now_epoch_secs: i64,
++    /// Directory holding prior sessions' Claude Code transcripts, when the
++    /// caller verified it exists. Mentioned as a slow last resort only.
++    pub(crate) transcript_dir: Option<&'a Path>,
++}
++
++fn when(epoch: i64, now: i64) -> String {
++    match format_elapsed_ago(epoch, now) {
++        Some(ago) => format!("{ago} ({})", format_epoch_iso8601(epoch)),
++        None => format_epoch_iso8601(epoch),
++    }
++}
++
++/// Render the session-start brief handed to a fresh coordinator session
++/// as its initial prompt. Pure over its inputs.
++pub(crate) fn compose_start_brief(inputs: StartBriefInputs<'_>) -> String {
++    let StartBriefInputs {
++        state,
++        previous,
++        reason,
++        now_epoch_secs: now,
++        transcript_dir,
++    } = inputs;
++    let mut out = String::new();
++    out.push_str("[Boss coordinator session start: automatic handoff brief from the engine]\n\n");
++    out.push_str(&format!(
++        "You are a fresh coordinator session; {}. Everything the operator told the previous session is gone from \
++         your context. What follows is the engine's report on the session handoff.\n\n",
++        reason.describe()
++    ));
++
++    let previous_started = previous.and_then(|p| p.spawned_at).map(|at| when(at, now));
++    let previous_phrase = match (&previous_started, previous) {
++        (Some(started), _) => format!("the session that just ended (started {started})"),
++        (None, Some(_)) => "the session that just ended".to_owned(),
++        (None, None) => "the previous session".to_owned(),
++    };
++
++    match state {
++        HandoffState::Present(handoff) => {
++            let written = when(handoff.written_at, now);
++            let by_previous =
++                previous.is_some_and(|p| !p.spawn_token.is_empty() && p.spawn_token == handoff.writer_spawn_token);
++            if by_previous {
++                out.push_str(&format!(
++                    "HANDOFF PRESENT: written by {previous_phrase}, {written}. Facts in it are current as of that \
++                     time, not now.\n"
++                ));
++            } else if handoff.writer_spawn_token.is_empty() {
++                out.push_str(&format!(
++                    "HANDOFF PRESENT (writer unknown): a handoff was written {written}, but the engine has no record \
++                     of the session that wrote it. Treat it as possibly stale and confirm its facts with the \
++                     operator.\n"
++                ));
++            } else if previous.is_some() {
++                out.push_str(&format!(
++                    "HANDOFF STALE: {previous_phrase} never wrote a handoff. The newest handoff, below, was written \
++                     by an EARLIER session, {written}. Everything the operator told the session that just ended is \
++                     NOT in it. Say so in your first reply and ask the operator what changed since then before \
++                     relying on any of it.\n"
++                ));
++            } else {
++                out.push_str(&format!(
++                    "HANDOFF PRESENT (writer unknown): a handoff was written {written}, but the engine has no record \
++                     of the session that wrote it. Treat it as possibly stale and confirm its facts with the \
++                     operator.\n"
++                ));
++            }
++            out.push_str("--- handoff begins ---\n");
++            out.push_str(handoff.body.trim_end());
++            out.push_str("\n--- handoff ends ---\n");
++        }
++        HandoffState::Missing => {
++            if reason == CoordinatorStartReason::FirstCreation && previous.is_none() {
++                out.push_str(
++                    "NO HANDOFF: none is expected. This is the first coordinator session on this engine, so there \
++                     is no previous session to hand anything off.\n",
++                );
++            } else {
++                out.push_str(&format!(
++                    "NO HANDOFF AVAILABLE: no coordinator session has ever written one, so {previous_phrase} left \
++                     nothing behind. This is NOT the same as \"nothing to hand off\": anything the operator said \
++                     in that session (infrastructure taken down or brought back, flags flipped, decisions, things \
++                     not to do) is lost unless they repeat it. Say so in your first reply and ask the operator \
++                     what you should know before you act on anything.\n"
++                ));
++            }
++        }
++        HandoffState::Unreadable(error) => {
++            out.push_str(&format!(
++                "HANDOFF UNREADABLE: a handoff is stored but the engine could not read it: {error}. Treat this \
++                 exactly like a missing handoff ({previous_phrase} may have written facts you cannot see), tell \
++                 the operator the stored handoff is unreadable so it can be investigated, and ask them what you \
++                 should know before you act on anything.\n"
++            ));
++        }
++    }
++
++    if let Some(dir) = transcript_dir {
++        out.push_str(&format!(
++            "\nLast resort only: prior sessions' Claude Code transcripts are under {} (newest *.jsonl by mtime). \
++             Grepping them is slow and unreliable; use it only when the handoff is missing or stale and the \
++             operator is unavailable, never as a substitute for asking.\n",
++            dir.display()
++        ));
++    }
++
++    out.push_str(
++        "\nDo this now, before anything else:\n\
++         1. Your first reply states which handoff state applies (present / stale / missing / unreadable) in one \
++         line, then summarizes the handoff in a few lines if there is one.\n\
++         2. Treat every infrastructure, host, flag, tmux, or pause fact from the handoff as \"as of the time it was \
++         written\". Before filing work, briefing an agent, or raising an alarm that depends on such a fact, \
++         confirm it is still true (a fresh read, or ask the operator).\n\
++         3. Once absorbed, write a fresh handoff via `boss handoff write` carrying forward what is still true, so \
++         the next restart is handed THIS session's knowledge. Then keep it current: refresh it whenever the \
++         operator states a fact that changed the world, makes a decision, or says not to do something. The \
++         \"Session handoff\" section of your instructions has the format.\n",
++    );
++    out
++}
++
++/// Claude Code stores a project's transcripts under
++/// `~/.claude/projects/<encoded cwd>/`, where the encoding replaces every
++/// character outside `[A-Za-z0-9]` with `-`. Pure; the caller decides
++/// whether the directory actually exists.
++pub(crate) fn transcript_projects_dir(home: &Path, working_directory: &Path) -> PathBuf {
++    let encoded: String = working_directory
++        .to_string_lossy()
++        .chars()
++        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
++        .collect();
++    home.join(".claude").join("projects").join(encoded)
++}
++
++/// [`transcript_projects_dir`] for the real `$HOME`, only when it exists.
++pub(crate) fn existing_transcript_dir(working_directory: &Path) -> Option<PathBuf> {
++    let home = std::env::var_os("HOME")?;
++    let dir = transcript_projects_dir(Path::new(&home), working_directory);
++    dir.is_dir().then_some(dir)
++}
++
++/// Write the brief where the coordinator's launch command reads it from.
++/// Returns the absolute path written.
++pub(crate) fn write_start_brief(working_directory: &Path, brief: &str) -> Result<PathBuf> {
++    let dir = working_directory.join(".claude");
++    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
++    let path = dir.join(START_BRIEF_FILENAME);
++    std::fs::write(&path, brief).with_context(|| format!("writing session-start brief to {}", path.display()))?;
++    Ok(path)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const NOW: i64 = 1_756_800_000;
++
++    fn present(written_at: i64, writer: &str) -> HandoffState {
++        HandoffState::Present(CoordinatorHandoff {
++            body: "- greyarea is shut down (operator, 19:22 PDT)\n- tmux hosting re-enabled\n".to_owned(),
++            written_at,
++            writer_spawn_token: writer.to_owned(),
++        })
++    }
++
++    fn previous(token: &str, spawned_at: Option<i64>) -> PreviousSession {
++        PreviousSession {
++            spawn_token: token.to_owned(),
++            spawned_at,
++        }
++    }
++
++    fn brief(state: &HandoffState, previous: Option<&PreviousSession>, reason: CoordinatorStartReason) -> String {
++        compose_start_brief(StartBriefInputs {
++            state,
++            previous,
++            reason,
++            now_epoch_secs: NOW,
++            transcript_dir: None,
++        })
++    }
++
++    #[test]
++    fn validate_trims_and_rejects_blank_bodies() {
++        assert_eq!(validate_handoff_body("  - fact \n\n").unwrap(), "- fact");
++        let err = validate_handoff_body(" \n\t").unwrap_err();
++        assert!(err.contains("empty"), "got: {err}");
++    }
++
++    #[test]
++    fn validate_rejects_oversize_bodies_with_the_cap_named() {
++        let big = "x".repeat(MAX_HANDOFF_BYTES + 1);
++        let err = validate_handoff_body(&big).unwrap_err();
++        assert!(err.contains(&MAX_HANDOFF_BYTES.to_string()), "got: {err}");
++        assert!(validate_handoff_body(&"x".repeat(MAX_HANDOFF_BYTES)).is_ok());
++    }
++
++    #[test]
++    fn state_distinguishes_missing_present_and_unreadable() {
++        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
++        assert_eq!(db.coordinator_handoff_state(), HandoffState::Missing);
++
++        let written = db.set_coordinator_handoff("- fact", "token-a", NOW).unwrap();
++        assert_eq!(db.coordinator_handoff_state(), HandoffState::Present(written));
++
++        db.set_metadata(HANDOFF_METADATA_KEY, "{not json").unwrap();
++        match db.coordinator_handoff_state() {
++            HandoffState::Unreadable(reason) => assert!(reason.contains("not valid JSON"), "got: {reason}"),
++            other => panic!("corrupt value must read as Unreadable, got {other:?}"),
++        }
++    }
++
++    #[test]
++    fn view_marks_current_session_only_on_exact_token_match() {
++        let handoff = CoordinatorHandoff {
++            body: "- fact".to_owned(),
++            written_at: NOW - 240,
++            writer_spawn_token: "token-a".to_owned(),
++        };
++        let view = handoff_view(&handoff, Some("token-a"), NOW);
++        assert!(view.written_by_current_session);
++        assert_eq!(view.age_secs, 240);
++        assert_eq!(view.written_at_iso8601, format_epoch_iso8601(NOW - 240));
++        assert!(!handoff_view(&handoff, Some("token-b"), NOW).written_by_current_session);
++        assert!(!handoff_view(&handoff, None, NOW).written_by_current_session);
++
++        let anonymous = CoordinatorHandoff {
++            writer_spawn_token: String::new(),
++            ..handoff
++        };
++        assert!(
++            !handoff_view(&anonymous, Some(""), NOW).written_by_current_session,
++            "an empty writer token must never match, even against an empty current token"
++        );
++    }
++
++    #[test]
++    fn brief_reports_a_handoff_written_by_the_session_that_just_ended() {
++        let state = present(NOW - 240, "token-a");
++        let prev = previous("token-a", Some(NOW - 3600));
++        let text = brief(&state, Some(&prev), CoordinatorStartReason::PaneDead);
++        assert!(
++            text.contains("HANDOFF PRESENT: written by the session that just ended"),
++            "{text}"
++        );
++        assert!(text.contains("4 minutes ago"), "{text}");
++        assert!(
++            text.contains("--- handoff begins ---\n- greyarea is shut down"),
++            "{text}"
++        );
++        assert!(text.contains("claude process exited"), "{text}");
++        assert!(!text.contains("STALE"), "{text}");
++    }
++
++    #[test]
++    fn brief_flags_a_handoff_left_by_an_earlier_session_as_stale() {
++        // The ended session (token-b) never refreshed the handoff token-a
++        // wrote: an abrupt kill must read as a gap, not as a handoff.
++        let state = present(NOW - 3 * 86_400, "token-a");
++        let prev = previous("token-b", Some(NOW - 7200));
++        let text = brief(&state, Some(&prev), CoordinatorStartReason::SessionMissing);
++        assert!(text.contains("HANDOFF STALE"), "{text}");
++        assert!(text.contains("never wrote a handoff"), "{text}");
++        assert!(text.contains("3 days ago"), "{text}");
++        assert!(text.contains("started 2 hours ago"), "{text}");
++        assert!(text.contains("--- handoff begins ---"), "{text}");
++    }
++
++    #[test]
++    fn brief_with_no_previous_record_does_not_claim_a_writer() {
++        let state = present(NOW - 60, "token-a");
++        let text = brief(&state, None, CoordinatorStartReason::FirstCreation);
++        assert!(text.contains("HANDOFF PRESENT (writer unknown)"), "{text}");
++    }
++
++    #[test]
++    fn brief_is_loud_when_nothing_was_ever_written() {
++        let prev = previous("token-b", Some(NOW - 600));
++        let text = brief(&HandoffState::Missing, Some(&prev), CoordinatorStartReason::PaneDead);
++        assert!(text.contains("NO HANDOFF AVAILABLE"), "{text}");
++        assert!(text.contains("NOT the same as \"nothing to hand off\""), "{text}");
++        assert!(text.contains("started 10 minutes ago"), "{text}");
++    }
++
++    #[test]
++    fn brief_does_not_alarm_on_the_very_first_session() {
++        let text = brief(&HandoffState::Missing, None, CoordinatorStartReason::FirstCreation);
++        assert!(text.contains("NO HANDOFF: none is expected"), "{text}");
++        assert!(!text.contains("NO HANDOFF AVAILABLE"), "{text}");
++    }
++
++    #[test]
++    fn brief_separates_unreadable_from_missing() {
++        let state = HandoffState::Unreadable("stored coordinator handoff is not valid JSON: eof".to_owned());
++        let prev = previous("token-b", None);
++        let text = brief(
++            &state,
++            Some(&prev),
++            CoordinatorStartReason::Recreate(CoordinatorRecreateReason::OperatorReset),
++        );
++        assert!(text.contains("HANDOFF UNREADABLE"), "{text}");
++        assert!(text.contains("not valid JSON: eof"), "{text}");
++        assert!(text.contains("operator explicitly reset"), "{text}");
++        assert!(!text.contains("NO HANDOFF AVAILABLE"), "{text}");
++    }
++
++    #[test]
++    fn brief_always_ends_with_the_consumption_steps_and_names_the_transcript_fallback() {
++        let dir = PathBuf::from("/home/op/.claude/projects/-x-boss-session");
++        let text = compose_start_brief(StartBriefInputs {
++            state: &HandoffState::Missing,
++            previous: None,
++            reason: CoordinatorStartReason::SessionMissing,
++            now_epoch_secs: NOW,
++            transcript_dir: Some(&dir),
++        });
++        assert!(text.contains("boss handoff write"), "{text}");
++        assert!(text.contains("Last resort only"), "{text}");
++        assert!(text.contains(&dir.display().to_string()), "{text}");
++        let without = brief(&HandoffState::Missing, None, CoordinatorStartReason::SessionMissing);
++        assert!(!without.contains("Last resort only"), "{without}");
++    }
++
++    #[test]
++    fn transcript_dir_uses_claude_codes_cwd_encoding() {
++        let dir = transcript_projects_dir(
++            Path::new("/Users/op"),
++            Path::new("/Users/op/Some Dir/acme/boss-session"),
++        );
++        assert_eq!(
++            dir,
++            PathBuf::from("/Users/op/.claude/projects/-Users-op-Some-Dir-acme-boss-session")
++        );
++    }
++
++    #[test]
++    fn write_start_brief_creates_the_claude_dir_and_returns_the_path() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = write_start_brief(dir.path(), "brief").unwrap();
++        assert_eq!(path, dir.path().join(".claude").join(START_BRIEF_FILENAME));
++        assert_eq!(std::fs::read_to_string(path).unwrap(), "brief");
++    }
++}
+diff --git a/tools/boss/engine/core/src/coordinator_tmux.rs b/tools/boss/engine/core/src/coordinator_tmux.rs
+index 16c9a1f481..4bac295075 100644
+--- a/tools/boss/engine/core/src/coordinator_tmux.rs
++++ b/tools/boss/engine/core/src/coordinator_tmux.rs
+@@ -17,6 +17,7 @@ use serde_json::json;
+ use sha2::{Digest, Sha256};
+ 
+ use crate::audit;
++use crate::coordinator_handoff::{self, CoordinatorStartReason, HandoffState, PreviousSession, StartBriefInputs};
+ use crate::engine_control::generate_token;
+ use crate::spawn_flow::TMUX_SESSION_SCHEMA;
+ use crate::tmux_session_options::insert_color_environment;
+@@ -65,36 +66,36 @@ impl ClaudeVersionProbe for RealClaudeVersionProbe {
+     }
+ }
+ 
++/// Every input the coordinator spawn/reconcile lifecycle needs: the
++/// metadata store, the tmux handle to poll the (possibly pre-existing)
++/// session on, the tmux handle any *new* session must be created on
++/// (`tmux` and `create_tmux` differ only during legacy-server routing —
++/// see [`resolve_active_handle`]), the requested model, the prepared
++/// session directory, and the version probe. Grouping these lets every
++/// lifecycle function below take one borrowed context instead of
++/// threading the same five values through positionally at every call.
++#[derive(Clone, Copy, bon::Builder)]
++pub(crate) struct CoordinatorSpawn<'a> {
++    pub(crate) work_db: &'a WorkDb,
++    pub(crate) tmux: &'a Tmux,
++    pub(crate) create_tmux: &'a Tmux,
++    pub(crate) model: &'a str,
++    pub(crate) working_directory: &'a Path,
++    pub(crate) version_probe: &'a dyn ClaudeVersionProbe,
++}
++
+ /// Create or recover the coordinator for an app that has just registered.
+ ///
+ /// A model mismatch leaves the live conversation intact; the app compares the
+ /// returned model with its requested model before asking for replacement.
+-/// `working_directory` is the prepared Boss-session directory; callers
+-/// resolve it once via [`coordinator_working_directory`]. `version_probe` is
+-/// only ever consulted when this call actually creates a new session (see
++/// `spawn.working_directory` is the prepared Boss-session directory; callers
++/// resolve it once via [`coordinator_working_directory`]. `spawn.version_probe`
++/// is only ever consulted when this call actually creates a new session (see
+ /// [`start_new`]).
+-pub(crate) async fn ensure_for_attach(
+-    work_db: &WorkDb,
+-    tmux: &Tmux,
+-    create_tmux: &Tmux,
+-    requested_model: &str,
+-    working_directory: &Path,
+-    version_probe: &dyn ClaudeVersionProbe,
+-) -> Result<CoordinatorTmuxRecord> {
+-    match work_db.coordinator_tmux_record()? {
+-        None => start_new(work_db, create_tmux, requested_model, working_directory, version_probe).await,
+-        Some(record) => {
+-            reconcile_existing(
+-                work_db,
+-                tmux,
+-                create_tmux,
+-                requested_model,
+-                record,
+-                working_directory,
+-                version_probe,
+-            )
+-            .await
+-        }
++pub(crate) async fn ensure_for_attach(spawn: &CoordinatorSpawn<'_>) -> Result<CoordinatorTmuxRecord> {
++    match spawn.work_db.coordinator_tmux_record()? {
++        None => start_new(spawn, CoordinatorStartReason::FirstCreation).await,
++        Some(record) => reconcile_existing(spawn, record).await,
+     }
+ }
+ 
+@@ -105,49 +106,44 @@ pub(crate) async fn ensure_for_attach(
+ ///
+ /// Returns the replacement record only when the viewer must reattach. A
+ /// healthy session and a live model mismatch are deliberately left alone.
+-pub(crate) async fn restart_if_dead(
+-    work_db: &WorkDb,
+-    tmux: &Tmux,
+-    create_tmux: &Tmux,
+-    requested_model: &str,
+-    working_directory: &Path,
+-    version_probe: &dyn ClaudeVersionProbe,
+-) -> Result<Option<CoordinatorTmuxRecord>> {
+-    let Some(record) = work_db.coordinator_tmux_record()? else {
++pub(crate) async fn restart_if_dead(spawn: &CoordinatorSpawn<'_>) -> Result<Option<CoordinatorTmuxRecord>> {
++    let Some(record) = spawn.work_db.coordinator_tmux_record()? else {
+         return Ok(None);
+     };
+-    if !session_exists(tmux, &record.session_name).await? {
+-        return start_new(work_db, create_tmux, requested_model, working_directory, version_probe)
+-            .await
+-            .map(Some);
++    if !session_exists(spawn.tmux, &record.session_name).await? {
++        return start_new(spawn, CoordinatorStartReason::SessionMissing).await.map(Some);
+     }
+-    let live_token = tmux.show_environment(&record.session_name, SPAWN_TOKEN_ENV).await?;
++    let live_token = spawn
++        .tmux
++        .show_environment(&record.session_name, SPAWN_TOKEN_ENV)
++        .await?;
+     match live_token {
+         Some(token) if token == record.spawn_token => {
+-            crate::tmux_session_options::apply(tmux, &record.session_name)
++            crate::tmux_session_options::apply(spawn.tmux, &record.session_name)
+                 .await
+                 .context("applying Boss coordinator tmux session options")?;
+         }
+         Some(_) => bail!("coordinator tmux token does not match the metadata singleton"),
+         None => bail!("coordinator tmux session exists without the metadata singleton token"),
+     }
+-    if tmux
++    if spawn
++        .tmux
+         .display_message(&record.session_name, DisplayField::PaneDead)
+         .await?
+         .trim()
+         != "1"
+     {
+         if record.spawn_state == "intended" {
+-            confirm_existing_intent(work_db, tmux, &record).await?;
++            confirm_existing_intent(spawn.work_db, spawn.tmux, &record).await?;
+         }
+         return Ok(None);
+     }
+-    tmux.kill_session_verified(&record.session_name, &record.spawn_token)
++    spawn
++        .tmux
++        .kill_session_verified(&record.session_name, &record.spawn_token)
+         .await
+         .context("removing dead coordinator tmux session before restart")?;
+-    start_new(work_db, create_tmux, requested_model, working_directory, version_probe)
+-        .await
+-        .map(Some)
++    start_new(spawn, CoordinatorStartReason::PaneDead).await.map(Some)
+ }
+ 
+ /// Consecutive-failure tracker for the coordinator tmux supervisor.
+@@ -273,27 +269,12 @@ impl CoordinatorRestartFailures {
+ /// automatic model-mismatch path and from a crash/session-loss restart
+ /// (`restart_if_dead`/`reconcile_existing`), neither of which audits this
+ /// event at all.
+-#[allow(clippy::too_many_arguments)]
+ pub(crate) async fn recreate_after_confirmation(
+-    work_db: &WorkDb,
+-    tmux: &Tmux,
+-    create_tmux: &Tmux,
+-    requested_model: &str,
++    spawn: &CoordinatorSpawn<'_>,
+     expected_spawn_token: &str,
+-    working_directory: &Path,
+     reason: CoordinatorRecreateReason,
+-    version_probe: &dyn ClaudeVersionProbe,
+ ) -> Result<CoordinatorTmuxRecord> {
+-    let result = recreate_after_confirmation_inner(
+-        work_db,
+-        tmux,
+-        create_tmux,
+-        requested_model,
+-        expected_spawn_token,
+-        working_directory,
+-        version_probe,
+-    )
+-    .await;
++    let result = recreate_after_confirmation_inner(spawn, expected_spawn_token, reason).await;
+     match &result {
+         Ok(record) => audit::record_event(
+             "coordinator_recreate",
+@@ -318,24 +299,27 @@ pub(crate) async fn recreate_after_confirmation(
+ }
+ 
+ async fn recreate_after_confirmation_inner(
+-    work_db: &WorkDb,
+-    tmux: &Tmux,
+-    create_tmux: &Tmux,
+-    requested_model: &str,
++    spawn: &CoordinatorSpawn<'_>,
+     expected_spawn_token: &str,
+-    working_directory: &Path,
+-    version_probe: &dyn ClaudeVersionProbe,
++    reason: CoordinatorRecreateReason,
+ ) -> Result<CoordinatorTmuxRecord> {
+-    let record = work_db
++    let record = spawn
++        .work_db
+         .coordinator_tmux_record()?
+         .ok_or_else(|| anyhow!("no coordinator tmux record exists"))?;
+     if record.spawn_token != expected_spawn_token {
+         bail!("coordinator changed before confirmation; refresh and confirm the current session instead");
+     }
+-    if session_exists(tmux, &record.session_name).await? {
+-        match tmux.show_environment(&record.session_name, SPAWN_TOKEN_ENV).await? {
++    if session_exists(spawn.tmux, &record.session_name).await? {
++        match spawn
++            .tmux
++            .show_environment(&record.session_name, SPAWN_TOKEN_ENV)
++            .await?
++        {
+             Some(token) if token == record.spawn_token => {
+-                tmux.kill_session_verified(&record.session_name, &record.spawn_token)
++                spawn
++                    .tmux
++                    .kill_session_verified(&record.session_name, &record.spawn_token)
+                     .await
+                     .context("destroying the confirmed coordinator session")?;
+             }
+@@ -343,54 +327,55 @@ async fn recreate_after_confirmation_inner(
+             None => bail!("coordinator tmux session exists without the metadata singleton token"),
+         }
+     }
+-    start_new(work_db, create_tmux, requested_model, working_directory, version_probe).await
++    start_new(spawn, CoordinatorStartReason::Recreate(reason)).await
+ }
+ 
+ async fn reconcile_existing(
+-    work_db: &WorkDb,
+-    tmux: &Tmux,
+-    create_tmux: &Tmux,
+-    requested_model: &str,
++    spawn: &CoordinatorSpawn<'_>,
+     mut record: CoordinatorTmuxRecord,
+-    working_directory: &Path,
+-    version_probe: &dyn ClaudeVersionProbe,
+ ) -> Result<CoordinatorTmuxRecord> {
+-    if !session_exists(tmux, &record.session_name).await? {
++    if !session_exists(spawn.tmux, &record.session_name).await? {
+         // Covers both crash windows in which metadata was committed but
+         // `new-session` never happened, and normal session loss. No live
+         // conversation remains, so recreation is non-destructive.
+-        return start_new(work_db, create_tmux, requested_model, working_directory, version_probe).await;
++        return start_new(spawn, CoordinatorStartReason::SessionMissing).await;
+     }
+-    let live_token = tmux.show_environment(&record.session_name, SPAWN_TOKEN_ENV).await?;
++    let live_token = spawn
++        .tmux
++        .show_environment(&record.session_name, SPAWN_TOKEN_ENV)
++        .await?;
+     match live_token {
+         Some(token) if token == record.spawn_token => {
+-            crate::tmux_session_options::apply(tmux, &record.session_name)
++            crate::tmux_session_options::apply(spawn.tmux, &record.session_name)
+                 .await
+                 .context("applying Boss coordinator tmux session options")?;
+-            if tmux
++            if spawn
++                .tmux
+                 .display_message(&record.session_name, DisplayField::PaneDead)
+                 .await?
+                 .trim()
+                 == "1"
+             {
+-                tmux.kill_session_verified(&record.session_name, &record.spawn_token)
++                spawn
++                    .tmux
++                    .kill_session_verified(&record.session_name, &record.spawn_token)
+                     .await
+                     .context("removing dead coordinator tmux session before restart")?;
+-                return start_new(work_db, create_tmux, requested_model, working_directory, version_probe).await;
++                return start_new(spawn, CoordinatorStartReason::PaneDead).await;
+             }
+             // Live matching-token sessions are left alone (including
+             // model mismatches, which the app surfaces for confirmation).
+             // An interrupted create still needs its token mirror repaired.
+             if record.spawn_state == "intended" {
+-                confirm_existing_intent(work_db, tmux, &record).await?;
++                confirm_existing_intent(spawn.work_db, spawn.tmux, &record).await?;
+                 record.spawn_state = "created".to_owned();
+             }
+-            seed_claude_version_baseline_if_missing(work_db, &mut record, version_probe).await;
++            seed_claude_version_baseline_if_missing(spawn.work_db, &mut record, spawn.version_probe).await;
+             // This branch is reached only when the engine is *adopting* a
+             // session that already existed (outlived a prior process) —
+             // as opposed to one just created by `start_new` above/below,
+             // which already has the current prompt by construction.
+-            maybe_nudge_prompt_change(work_db, tmux, &record, working_directory).await;
++            maybe_nudge_prompt_change(spawn.work_db, spawn.tmux, &record, spawn.working_directory).await;
+             Ok(record)
+         }
+         Some(_) => bail!("coordinator tmux token does not match the metadata singleton"),
+@@ -688,13 +673,19 @@ async fn maybe_nudge_prompt_change(
+     }
+ }
+ 
+-async fn start_new(
+-    work_db: &WorkDb,
+-    tmux: &Tmux,
+-    model: &str,
+-    working_directory: &Path,
+-    version_probe: &dyn ClaudeVersionProbe,
+-) -> Result<CoordinatorTmuxRecord> {
++/// Create a fresh coordinator session. `reason` says why the previous one
++/// (if any) is being replaced; it is rendered into the session-start
++/// handoff brief the new session receives as its initial prompt (see
++/// [`prepare_session_start_brief`]).
++async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason) -> Result<CoordinatorTmuxRecord> {
++    let CoordinatorSpawn {
++        work_db,
++        create_tmux: tmux,
++        model,
++        working_directory,
++        version_probe,
++        ..
++    } = *spawn;
+     let model = model.trim();
+     if model.is_empty() {
+         bail!("coordinator model may not be empty");
+@@ -705,6 +696,13 @@ async fn start_new(
+             working_directory.display()
+         );
+     }
++    // Capture the identity of the session being replaced *before* the new
++    // spawn intent overwrites the metadata record: the session-start brief
++    // needs it to tell the incoming session whether the outgoing one ever
++    // wrote a handoff after it started.
++    let previous = work_db
++        .coordinator_tmux_record()?
++        .map(|record| PreviousSession::from(&record));
+     let spawn_token = generate_token();
+     let claude_version = version_probe.probe().await;
+     work_db.record_coordinator_tmux_spawn_intent(
+@@ -713,6 +711,7 @@ async fn start_new(
+         model,
+         claude_version.as_deref(),
+     )?;
++    let initial_prompt = prepare_session_start_brief(work_db, working_directory, previous.as_ref(), reason);
+ 
+     let mut environment = BTreeMap::from([
+         (SPAWN_TOKEN_ENV.to_owned(), spawn_token.clone()),
+@@ -726,8 +725,12 @@ async fn start_new(
+     }
+     insert_color_environment(&mut environment);
+     let quoted_model = boss_ssh_transport::shell_quote(model);
++    // The brief rides along as `claude`'s positional initial prompt — the
++    // same shape worker panes use for `.claude/initial-prompt.txt` — so the
++    // incoming session consumes it on its first turn with no pane injection
++    // and no dependence on it choosing to read a file.
+     let command = format!(
+-        "{}unset ANTHROPIC_API_KEY; exec claude --model {quoted_model} --permission-mode auto",
++        "{}unset ANTHROPIC_API_KEY; exec claude --model {quoted_model} --permission-mode auto {initial_prompt}",
+         crate::runner::pane_spawn::path_prepend_clause("BOSS_BIN_DIR")
+     );
+     tmux.new_session(&NewSession {
+@@ -751,15 +754,103 @@ async fn start_new(
+         bail!("coordinator session was created but its metadata intent was replaced");
+     }
+     seed_prompt_nudge_baseline(work_db, working_directory);
++    let spawned_at = work_db
++        .coordinator_tmux_record()
++        .ok()
++        .flatten()
++        .and_then(|record| record.spawned_at);
+     Ok(CoordinatorTmuxRecord {
+         session_name: COORDINATOR_SESSION_NAME.to_owned(),
+         spawn_token,
+         spawn_state: "created".to_owned(),
+         model: model.to_owned(),
+         launched_claude_version: claude_version,
++        spawned_at,
+     })
+ }
+ 
++/// Compose the session-start handoff brief for a fresh coordinator
++/// session, persist it under the session directory, and return the shell
++/// fragment that hands it to `claude` as the positional initial prompt.
++///
++/// Never fails session creation. If the brief file cannot be written, the
++/// fragment is instead a short inline prompt that says so and points the
++/// session at `boss handoff show` — the incoming session must never start
++/// silently, as if there were nothing to hand off, because the engine hit
++/// a filesystem error. Every outcome is audited as
++/// `coordinator_handoff_brief`.
++fn prepare_session_start_brief(
++    work_db: &WorkDb,
++    working_directory: &Path,
++    previous: Option<&PreviousSession>,
++    reason: CoordinatorStartReason,
++) -> String {
++    let state = work_db.coordinator_handoff_state();
++    let now = boss_engine_utils::epoch_time::now_epoch_secs();
++    let transcript_dir = coordinator_handoff::existing_transcript_dir(working_directory);
++    let brief = coordinator_handoff::compose_start_brief(StartBriefInputs {
++        state: &state,
++        previous,
++        reason,
++        now_epoch_secs: now,
++        transcript_dir: transcript_dir.as_deref(),
++    });
++    let (handoff_written_at, written_by_previous) = match &state {
++        HandoffState::Present(handoff) => (
++            Some(handoff.written_at),
++            previous.is_some_and(|p| !p.spawn_token.is_empty() && p.spawn_token == handoff.writer_spawn_token),
++        ),
++        _ => (None, false),
++    };
++    audit::record_event(
++        "coordinator_handoff_brief",
++        &json!({
++            "outcome": state.audit_outcome(),
++            "start_reason": reason.audit_label(),
++            "previous_spawn_token": previous.map(|p| p.spawn_token.as_str()),
++            "previous_spawned_at": previous.and_then(|p| p.spawned_at),
++            "handoff_written_at": handoff_written_at,
++            "handoff_written_by_previous_session": written_by_previous,
++        }),
++    );
++    match coordinator_handoff::write_start_brief(working_directory, &brief) {
++        Ok(path) => {
++            tracing::info!(
++                path = %path.display(),
++                outcome = state.audit_outcome(),
++                start_reason = reason.audit_label(),
++                "coordinator handoff: session-start brief written for the incoming session"
++            );
++            format!(
++                "\"$(cat {})\"",
++                boss_ssh_transport::shell_quote(&path.to_string_lossy())
++            )
++        }
++        Err(error) => {
++            let error = format!("{error:#}");
++            tracing::error!(
++                error = %error,
++                "coordinator handoff: could not write the session-start brief; launching with an inline notice instead"
++            );
++            audit::record_event(
++                "coordinator_handoff_brief",
++                &json!({
++                    "outcome": "brief_unwritable",
++                    "handoff_state": state.audit_outcome(),
++                    "error": error,
++                }),
++            );
++            boss_ssh_transport::shell_quote(&format!(
++                "[Boss coordinator session start] The engine could not write your session-start handoff brief \
++                 ({error}). Stored handoff state per the engine: {}. Run `boss handoff show` now to read the \
++                 stored coordinator handoff, tell the operator in your first reply that the brief could not be \
++                 written, and follow the \"Session handoff\" section of your instructions.",
++                state.audit_outcome()
++            ))
++        }
++    }
++}
++
+ /// Parse `claude --version` stdout, e.g. `"2.1.237 (Claude Code)\n"` — the
+ /// first whitespace-separated token, when it is a dotted run of digits.
+ /// Mirrors the soft-parse shape `conformance::version_pin::parse_codex_version`
+@@ -1000,6 +1091,7 @@ mod tests {
+             spawn_state: "created".to_owned(),
+             model: "opus".to_owned(),
+             launched_claude_version: launched.map(str::to_owned),
++            spawned_at: None,
+         }
+     }
+ 
+@@ -1113,6 +1205,27 @@ mod tests {
+         }
+     }
+ 
++    /// Build a [`CoordinatorSpawn`] from the individual pieces tests
++    /// construct piecemeal, so call sites keep the flat argument shape
++    /// they had before the struct existed.
++    fn spawn_ctx<'a>(
++        work_db: &'a WorkDb,
++        tmux: &'a Tmux,
++        create_tmux: &'a Tmux,
++        model: &'a str,
++        working_directory: &'a Path,
++        version_probe: &'a dyn ClaudeVersionProbe,
++    ) -> CoordinatorSpawn<'a> {
++        CoordinatorSpawn {
++            work_db,
++            tmux,
++            create_tmux,
++            model,
++            working_directory,
++            version_probe,
++        }
++    }
++
+     fn fixture(server: FakeTmux) -> (WorkDb, Tmux, Arc<FakeTmux>, tempfile::TempDir) {
+         let server = Arc::new(server);
+         let tmux = Tmux::with_runner_and_socket("/usr/bin/tmux", server.clone(), boss_tmux::TEST_SOCKET_PATH).unwrap();
+@@ -1132,6 +1245,19 @@ mod tests {
+         (tmux, server)
+     }
+ 
++    /// The shell command a recorded `new-session` call launched, if any.
++    fn new_session_command(calls: &[Vec<String>]) -> Option<String> {
++        calls
++            .iter()
++            .find(|call| call.get(2).map(String::as_str) == Some("new-session"))
++            .and_then(|call| call.last().cloned())
++    }
++
++    fn start_brief(dir: &Path) -> String {
++        std::fs::read_to_string(dir.join(".claude").join(coordinator_handoff::START_BRIEF_FILENAME))
++            .expect("start_new must write the session-start brief")
++    }
++
+     fn send_keys_calls(calls: &[Vec<String>]) -> Vec<&Vec<String>> {
+         calls
+             .iter()
+@@ -1214,9 +1340,16 @@ mod tests {
+             legacy_tmux_for(FakeTmux::new(vec![COORDINATOR_SESSION_NAME], Some("legacy-token"), "0"));
+ 
+         let active_tmux = resolve_active_handle(&socket_tmux, Some(&legacy_tmux)).await;
+-        let record = ensure_for_attach(&db, active_tmux, &socket_tmux, "opus", dir.path(), &NoneProbe)
+-            .await
+-            .unwrap();
++        let record = ensure_for_attach(&spawn_ctx(
++            &db,
++            active_tmux,
++            &socket_tmux,
++            "opus",
++            dir.path(),
++            &NoneProbe,
++        ))
++        .await
++        .unwrap();
+ 
+         assert_eq!(record.spawn_state, "created");
+         assert!(
+@@ -1238,7 +1371,7 @@ mod tests {
+     #[tokio::test]
+     async fn ensure_without_record_writes_intent_before_new_session_and_mirrors_options() {
+         let (db, tmux, server, dir) = fixture(FakeTmux::new(vec![], None, "0"));
+-        let record = ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        let record = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+         assert_eq!(record.spawn_state, "created");
+@@ -1269,9 +1402,16 @@ mod tests {
+     #[tokio::test]
+     async fn new_session_records_the_injected_claude_version_without_a_real_probe() {
+         let (db, tmux, _server, dir) = fixture(FakeTmux::new(vec![], None, "0"));
+-        let record = ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &FixedProbe("2.1.237"))
+-            .await
+-            .unwrap();
++        let record = ensure_for_attach(&spawn_ctx(
++            &db,
++            &tmux,
++            &tmux,
++            "opus",
++            dir.path(),
++            &FixedProbe("2.1.237"),
++        ))
++        .await
++        .unwrap();
+         assert_eq!(record.launched_claude_version.as_deref(), Some("2.1.237"));
+     }
+ 
+@@ -1289,9 +1429,16 @@ mod tests {
+             )
+             .unwrap();
+ 
+-        let adopted = ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &FixedProbe("2.1.238"))
+-            .await
+-            .unwrap();
++        let adopted = ensure_for_attach(&spawn_ctx(
++            &db,
++            &tmux,
++            &tmux,
++            "opus",
++            dir.path(),
++            &FixedProbe("2.1.238"),
++        ))
++        .await
++        .unwrap();
+         assert_eq!(adopted.launched_claude_version.as_deref(), Some("2.1.238"));
+         assert_eq!(
+             db.coordinator_tmux_record()
+@@ -1303,9 +1450,16 @@ mod tests {
+             "adoption persists its current-version baseline"
+         );
+ 
+-        let later_adopt = ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &FixedProbe("2.1.239"))
+-            .await
+-            .unwrap();
++        let later_adopt = ensure_for_attach(&spawn_ctx(
++            &db,
++            &tmux,
++            &tmux,
++            "opus",
++            dir.path(),
++            &FixedProbe("2.1.239"),
++        ))
++        .await
++        .unwrap();
+         assert_eq!(
+             later_adopt.launched_claude_version.as_deref(),
+             Some("2.1.238"),
+@@ -1327,7 +1481,7 @@ mod tests {
+             )
+             .unwrap();
+ 
+-        let adopted = ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        let adopted = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+         assert_eq!(
+@@ -1339,9 +1493,16 @@ mod tests {
+             "the baseline must still read as missing after a failed probe"
+         );
+ 
+-        let retried = ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &FixedProbe("2.1.238"))
+-            .await
+-            .unwrap();
++        let retried = ensure_for_attach(&spawn_ctx(
++            &db,
++            &tmux,
++            &tmux,
++            "opus",
++            dir.path(),
++            &FixedProbe("2.1.238"),
++        ))
++        .await
++        .unwrap();
+         assert_eq!(
+             retried.launched_claude_version.as_deref(),
+             Some("2.1.238"),
+@@ -1354,7 +1515,7 @@ mod tests {
+         let (db, tmux, server, dir) = fixture(FakeTmux::new(vec![COORDINATOR_SESSION_NAME], Some("token"), "0"));
+         db.record_coordinator_tmux_spawn_intent(COORDINATOR_SESSION_NAME, "token", "opus", None)
+             .unwrap();
+-        let record = ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        let record = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+         assert_eq!(record.spawn_state, "created");
+@@ -1385,7 +1546,7 @@ mod tests {
+             .unwrap();
+         db.record_coordinator_tmux_session_created("token").unwrap();
+ 
+-        ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+ 
+@@ -1405,7 +1566,7 @@ mod tests {
+             .unwrap();
+         db.record_coordinator_tmux_session_created("token").unwrap();
+ 
+-        let replacement = restart_if_dead(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        let replacement = restart_if_dead(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+         assert!(replacement.is_none(), "a live session must not force reattach");
+@@ -1418,7 +1579,7 @@ mod tests {
+         db.record_coordinator_tmux_spawn_intent(COORDINATOR_SESSION_NAME, "token", "opus", None)
+             .unwrap();
+         db.record_coordinator_tmux_session_created("token").unwrap();
+-        ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+         let calls = server.calls();
+@@ -1440,7 +1601,7 @@ mod tests {
+             .unwrap();
+         db.record_coordinator_tmux_session_created("token").unwrap();
+         assert!(
+-            ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++            ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+                 .await
+                 .is_err()
+         );
+@@ -1461,7 +1622,7 @@ mod tests {
+             .unwrap();
+         db.record_coordinator_tmux_session_created("token").unwrap();
+ 
+-        let record = ensure_for_attach(&db, &tmux, &tmux, "sonnet", dir.path(), &NoneProbe)
++        let record = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "sonnet", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+ 
+@@ -1479,7 +1640,7 @@ mod tests {
+     async fn unprepared_working_directory_bails_before_new_session() {
+         let (db, tmux, server, _dir) = fixture(FakeTmux::new(vec![], None, "0"));
+         let missing = PathBuf::from("/tmp/boss-coordinator-session-does-not-exist");
+-        let err = ensure_for_attach(&db, &tmux, &tmux, "opus", &missing, &NoneProbe)
++        let err = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", &missing, &NoneProbe))
+             .await
+             .unwrap_err();
+         assert!(err.to_string().contains("not prepared"), "unexpected error: {err:#}");
+@@ -1497,14 +1658,9 @@ mod tests {
+         db.record_coordinator_tmux_session_created("token").unwrap();
+         assert!(
+             recreate_after_confirmation(
+-                &db,
+-                &tmux,
+-                &tmux,
+-                "sonnet",
++                &spawn_ctx(&db, &tmux, &tmux, "sonnet", dir.path(), &NoneProbe),
+                 "stale",
+-                dir.path(),
+                 CoordinatorRecreateReason::OperatorReset,
+-                &NoneProbe,
+             )
+             .await
+             .is_err()
+@@ -1561,14 +1717,9 @@ mod tests {
+         };
+ 
+         let record = recreate_after_confirmation(
+-            &db,
+-            &tmux,
+-            &tmux,
+-            "opus",
++            &spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &FixedProbe("2.1.238")),
+             "token",
+-            dir.path(),
+             CoordinatorRecreateReason::OperatorReset,
+-            &FixedProbe("2.1.238"),
+         )
+         .await
+         .unwrap();
+@@ -1615,14 +1766,9 @@ mod tests {
+         db.record_coordinator_tmux_session_created("token").unwrap();
+ 
+         let record = recreate_after_confirmation(
+-            &db,
+-            &tmux,
+-            &tmux,
+-            "sonnet",
++            &spawn_ctx(&db, &tmux, &tmux, "sonnet", dir.path(), &NoneProbe),
+             "token",
+-            dir.path(),
+             CoordinatorRecreateReason::OperatorReset,
+-            &NoneProbe,
+         )
+         .await
+         .unwrap();
+@@ -1666,14 +1812,9 @@ mod tests {
+         db.record_coordinator_tmux_session_created("token").unwrap();
+ 
+         recreate_after_confirmation(
+-            &db,
+-            &tmux,
+-            &tmux,
+-            "opus",
++            &spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe),
+             "token",
+-            dir.path(),
+             CoordinatorRecreateReason::OperatorReset,
+-            &NoneProbe,
+         )
+         .await
+         .unwrap();
+@@ -1695,14 +1836,9 @@ mod tests {
+         db.record_coordinator_tmux_session_created("token").unwrap();
+ 
+         recreate_after_confirmation(
+-            &db,
+-            &tmux,
+-            &tmux,
+-            "opus",
++            &spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe),
+             "token",
+-            dir.path(),
+             CoordinatorRecreateReason::OperatorReset,
+-            &NoneProbe,
+         )
+         .await
+         .unwrap();
+@@ -1729,14 +1865,9 @@ mod tests {
+ 
+         let missing = PathBuf::from("/tmp/boss-coordinator-reset-does-not-exist");
+         let err = recreate_after_confirmation(
+-            &db,
+-            &tmux,
+-            &tmux,
+-            "opus",
++            &spawn_ctx(&db, &tmux, &tmux, "opus", &missing, &NoneProbe),
+             "token",
+-            &missing,
+             CoordinatorRecreateReason::OperatorReset,
+-            &NoneProbe,
+         )
+         .await
+         .unwrap_err();
+@@ -1752,7 +1883,7 @@ mod tests {
+         std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
+ 
+         let (tmux, server) = tmux_for(FakeTmux::new(vec![], None, "0"));
+-        ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+ 
+@@ -1774,7 +1905,7 @@ mod tests {
+         std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
+ 
+         let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
+-        let created = ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+ 
+@@ -1785,7 +1916,7 @@ mod tests {
+             Some(&created.spawn_token),
+             "0",
+         ));
+-        ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+ 
+@@ -1809,7 +1940,7 @@ mod tests {
+         assert_eq!(db.get_metadata(PROMPT_NUDGE_HASH_KEY).unwrap(), None);
+ 
+         let (tmux, server) = tmux_for(FakeTmux::new(vec![COORDINATOR_SESSION_NAME], Some("token"), "0"));
+-        ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+ 
+@@ -1831,7 +1962,7 @@ mod tests {
+         std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
+ 
+         let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
+-        let created = ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+ 
+@@ -1841,7 +1972,7 @@ mod tests {
+             Some(&created.spawn_token),
+             "0",
+         ));
+-        ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+ 
+@@ -1870,7 +2001,7 @@ mod tests {
+         std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
+ 
+         let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
+-        let created = ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+ 
+@@ -1880,7 +2011,7 @@ mod tests {
+             Some(&created.spawn_token),
+             "0",
+         ));
+-        ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+ 
+@@ -1890,7 +2021,7 @@ mod tests {
+             Some(&created.spawn_token),
+             "0",
+         ));
+-        ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+ 
+@@ -1907,7 +2038,7 @@ mod tests {
+         std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
+ 
+         let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
+-        let created = ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+         let hash_v1 = hash_rendered_prompt(dir.path()).unwrap();
+@@ -1920,7 +2051,7 @@ mod tests {
+             "0",
+             true,
+         ));
+-        ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+         assert!(
+@@ -1940,7 +2071,7 @@ mod tests {
+             Some(&created.spawn_token),
+             "0",
+         ));
+-        ensure_for_attach(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe)
++        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
+             .await
+             .unwrap();
+         assert_eq!(
+@@ -1954,4 +2085,161 @@ mod tests {
+             "a successful retry must advance the stored hash"
+         );
+     }
++
++    // --- coordinator session handoff brief ---
++
++    #[tokio::test]
++    async fn fresh_session_launches_with_the_start_brief_as_its_initial_prompt() {
++        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
++        let dir = tempfile::tempdir().unwrap();
++        std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
++
++        let (tmux, server) = tmux_for(FakeTmux::new(vec![], None, "0"));
++        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
++            .await
++            .unwrap();
++
++        let command = new_session_command(&server.calls()).expect("a new-session call");
++        let brief_path = dir
++            .path()
++            .join(".claude")
++            .join(coordinator_handoff::START_BRIEF_FILENAME);
++        let expected_fragment = format!(
++            "--permission-mode auto \"$(cat {})\"",
++            boss_ssh_transport::shell_quote(&brief_path.to_string_lossy())
++        );
++        assert!(
++            command.ends_with(&expected_fragment),
++            "launch command must hand the brief to claude as its positional initial prompt, got {command:?}"
++        );
++        let brief = start_brief(dir.path());
++        assert!(
++            brief.contains("NO HANDOFF: none is expected"),
++            "the very first session must not be told a handoff is missing, got {brief:?}"
++        );
++        assert!(brief.contains("first coordinator session on this engine"), "{brief}");
++    }
++
++    #[tokio::test]
++    async fn restart_after_a_dead_pane_briefs_the_handoff_the_ended_session_wrote() {
++        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
++        let dir = tempfile::tempdir().unwrap();
++        std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
++        let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
++        let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
++            .await
++            .unwrap();
++        db.set_coordinator_handoff(
++            "- greyarea is shut down (operator said so)",
++            &created.spawn_token,
++            boss_engine_utils::epoch_time::now_epoch_secs(),
++        )
++        .unwrap();
++
++        // The claude process exited; the tmux session survives with a dead pane.
++        let (tmux, server) = tmux_for(FakeTmux::new(
++            vec![COORDINATOR_SESSION_NAME],
++            Some(&created.spawn_token),
++            "1",
++        ));
++        let replacement = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
++            .await
++            .unwrap();
++        assert_ne!(replacement.spawn_token, created.spawn_token);
++        assert!(new_session_command(&server.calls()).is_some());
++
++        let brief = start_brief(dir.path());
++        assert!(
++            brief.contains("HANDOFF PRESENT: written by the session that just ended"),
++            "{brief}"
++        );
++        assert!(brief.contains("claude process exited"), "{brief}");
++        assert!(brief.contains("- greyarea is shut down (operator said so)"), "{brief}");
++        assert!(!brief.contains("HANDOFF STALE"), "{brief}");
++    }
++
++    #[tokio::test]
++    async fn restart_with_no_handoff_ever_written_is_loud_about_it() {
++        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
++        let dir = tempfile::tempdir().unwrap();
++        std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
++        let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
++        let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
++            .await
++            .unwrap();
++
++        // The whole tmux session vanished (engine/tmux restart) with no
++        // handoff ever written.
++        let (tmux, _server) = tmux_for(FakeTmux::new(vec![], Some(&created.spawn_token), "0"));
++        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
++            .await
++            .unwrap();
++
++        let brief = start_brief(dir.path());
++        assert!(brief.contains("NO HANDOFF AVAILABLE"), "{brief}");
++        assert!(brief.contains("tmux session no longer existed"), "{brief}");
++        assert!(brief.contains("the session that just ended (started"), "{brief}");
++        assert!(!brief.contains("none is expected"), "{brief}");
++    }
++
++    #[tokio::test]
++    async fn restart_flags_a_handoff_from_an_earlier_session_as_stale() {
++        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
++        let dir = tempfile::tempdir().unwrap();
++        std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
++        let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
++        let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
++            .await
++            .unwrap();
++        // Written by some session before `created` — the one that just
++        // ended was killed before it ever refreshed it.
++        db.set_coordinator_handoff("- old fact", "an-older-session", 1_700_000_000)
++            .unwrap();
++
++        let (tmux, _server) = tmux_for(FakeTmux::new(
++            vec![COORDINATOR_SESSION_NAME],
++            Some(&created.spawn_token),
++            "1",
++        ));
++        ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
++            .await
++            .unwrap();
++
++        let brief = start_brief(dir.path());
++        assert!(brief.contains("HANDOFF STALE"), "{brief}");
++        assert!(brief.contains("never wrote a handoff"), "{brief}");
++        assert!(brief.contains("- old fact"), "{brief}");
++    }
++
++    #[tokio::test]
++    async fn operator_reset_brief_names_the_reset_and_an_unreadable_handoff() {
++        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
++        let dir = tempfile::tempdir().unwrap();
++        std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
++        let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
++        let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
++            .await
++            .unwrap();
++        db.set_metadata(coordinator_handoff::HANDOFF_METADATA_KEY, "{corrupt")
++            .unwrap();
++
++        let (tmux, _server) = tmux_for(FakeTmux::new(
++            vec![COORDINATOR_SESSION_NAME],
++            Some(&created.spawn_token),
++            "0",
++        ));
++        recreate_after_confirmation(
++            &spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe),
++            &created.spawn_token,
++            CoordinatorRecreateReason::OperatorReset,
++        )
++        .await
++        .unwrap();
++
++        let brief = start_brief(dir.path());
++        assert!(brief.contains("operator explicitly reset the coordinator"), "{brief}");
++        assert!(brief.contains("HANDOFF UNREADABLE"), "{brief}");
++        assert!(brief.contains("not valid JSON"), "{brief}");
++        assert!(!brief.contains("NO HANDOFF AVAILABLE"), "{brief}");
++    }
+ }
+diff --git a/tools/boss/engine/core/src/lib.rs b/tools/boss/engine/core/src/lib.rs
+index a71b0afc94..10de0e4f6b 100644
+--- a/tools/boss/engine/core/src/lib.rs
++++ b/tools/boss/engine/core/src/lib.rs
+@@ -38,6 +38,7 @@ pub mod conflict_remediation;
+ pub mod conflict_stop_gate;
+ pub mod conflict_watch;
+ pub mod coordinator;
++pub(crate) mod coordinator_handoff;
+ pub(crate) mod coordinator_tmux;
+ pub mod cost_pricing;
+ pub mod cost_report;
+diff --git a/tools/boss/engine/core/src/work/coordinator_tmux.rs b/tools/boss/engine/core/src/work/coordinator_tmux.rs
+index 7737e55ee2..ae664b0422 100644
+--- a/tools/boss/engine/core/src/work/coordinator_tmux.rs
++++ b/tools/boss/engine/core/src/work/coordinator_tmux.rs
+@@ -1,7 +1,7 @@
+ //! Durable metadata for the singleton coordinator tmux session.
+ //!
+ //! Unlike worker tmux sessions, the coordinator has no execution/run row to
+-//! carry its durable identity. These four metadata keys are therefore updated
++//! carry its durable identity. These metadata keys are therefore updated
+ //! together in one SQLite transaction before tmux receives `new-session`.
+ 
+ use anyhow::Result;
+@@ -14,8 +14,15 @@ const SPAWN_TOKEN_KEY: &str = "coordinator.tmux_spawn_token";
+ const SPAWN_STATE_KEY: &str = "coordinator.tmux_spawn_state";
+ const MODEL_KEY: &str = "coordinator.tmux_model";
+ const CLAUDE_VERSION_KEY: &str = "coordinator.tmux_claude_version";
++/// Unix epoch seconds at which the spawn intent for the current record was
++/// committed — i.e. when this coordinator session was started. Read back by
++/// the session-handoff brief (`crate::coordinator_handoff`) so an incoming
++/// session can be told when the session it replaces began, and whether that
++/// session ever wrote a handoff after starting.
++const SPAWNED_AT_KEY: &str = "coordinator.tmux_spawned_at";
+ 
+-#[derive(Debug, Clone, PartialEq, Eq)]
++#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
++#[builder(on(String, into))]
+ pub(crate) struct CoordinatorTmuxRecord {
+     pub(crate) session_name: String,
+     pub(crate) spawn_token: String,
+@@ -25,6 +32,9 @@ pub(crate) struct CoordinatorTmuxRecord {
+     /// probed once at creation time. `None` for a record predating this
+     /// field, or when the probe failed — never a guess.
+     pub(crate) launched_claude_version: Option<String>,
++    /// When this session's spawn intent was committed (epoch seconds).
++    /// `None` for a record predating this field — never a guess.
++    pub(crate) spawned_at: Option<i64>,
+ }
+ 
+ impl WorkDb {
+@@ -52,12 +62,17 @@ impl WorkDb {
+         // empty string — the update-available check must treat that as
+         // "can't tell", never "no update".
+         let launched_claude_version = value_for(CLAUDE_VERSION_KEY)?.filter(|v| !v.is_empty());
++        // Same posture again: a record from before this key was written has
++        // no start time, and an unparseable value is treated the same way
++        // rather than surfacing a bogus epoch.
++        let spawned_at = value_for(SPAWNED_AT_KEY)?.and_then(|v| v.trim().parse::<i64>().ok());
+         Ok(Some(CoordinatorTmuxRecord {
+             session_name,
+             spawn_token,
+             spawn_state,
+             model,
+             launched_claude_version,
++            spawned_at,
+         }))
+     }
+ 
+@@ -74,6 +89,7 @@ impl WorkDb {
+         claude_version: Option<&str>,
+     ) -> Result<()> {
+         let mut conn = self.connect()?;
++        let spawned_at = boss_engine_utils::epoch_time::now_epoch_secs().to_string();
+         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+         for (key, value) in [
+             (SESSION_NAME_KEY, session_name),
+@@ -81,6 +97,7 @@ impl WorkDb {
+             (SPAWN_STATE_KEY, "intended"),
+             (MODEL_KEY, model),
+             (CLAUDE_VERSION_KEY, claude_version.unwrap_or_default()),
++            (SPAWNED_AT_KEY, spawned_at.as_str()),
+         ] {
+             tx.execute(
+                 "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+@@ -147,15 +164,19 @@ mod tests {
+         let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+         db.record_coordinator_tmux_spawn_intent("boss-coordinator", "token-a", "opus", Some("2.1.0"))
+             .unwrap();
++        let mut record = db.coordinator_tmux_record().unwrap().unwrap();
++        let spawned_at = record.spawned_at.take().expect("spawn intent must stamp a start time");
++        assert!(spawned_at > 0, "start time must be a real epoch, got {spawned_at}");
+         assert_eq!(
+-            db.coordinator_tmux_record().unwrap(),
+-            Some(CoordinatorTmuxRecord {
++            record,
++            CoordinatorTmuxRecord {
+                 session_name: "boss-coordinator".to_owned(),
+                 spawn_token: "token-a".to_owned(),
+                 spawn_state: "intended".to_owned(),
+                 model: "opus".to_owned(),
+                 launched_claude_version: Some("2.1.0".to_owned()),
+-            })
++                spawned_at: None,
++            }
+         );
+         assert!(!db.record_coordinator_tmux_session_created("token-b").unwrap());
+         assert!(db.record_coordinator_tmux_session_created("token-a").unwrap());
+diff --git a/tools/boss/engine/worker-policy/src/policy.rs b/tools/boss/engine/worker-policy/src/policy.rs
+index 96c8feded6..df2613fe4c 100644
+--- a/tools/boss/engine/worker-policy/src/policy.rs
++++ b/tools/boss/engine/worker-policy/src/policy.rs
+@@ -427,12 +427,19 @@ pub fn worker_verb_decision(request: &FrontendRequest) -> WorkerVerbDecision {
+         // Registration verbs *establish* the trust roots this gate is built
+         // on. A worker calling one would be repointing the engine's notion
+         // of who the app or the Boss session is.
++        //
++        // The session handoff is the coordinator's own note to its
++        // successor; a worker has no business reading the operator's
++        // standing instructions to the coordinator, let alone rewriting
++        // them.
+         FrontendRequest::EngineResponse { .. }
++        | FrontendRequest::GetCoordinatorHandoff
+         | FrontendRequest::RecreateCoordinator { .. }
+         | FrontendRequest::RegisterAppSession
+         | FrontendRequest::RegisterCapabilities { .. }
+         | FrontendRequest::ReportSelectedProduct { .. }
+         | FrontendRequest::ReportWorkerSpawnFailed { .. }
++        | FrontendRequest::SetCoordinatorHandoff { .. }
+         | FrontendRequest::Shutdown { .. }
+         | FrontendRequest::SpawnCapabilityRestored
+         | FrontendRequest::UpdateWorkerShellPid { .. }
+diff --git a/tools/boss/engine/worker-policy/src/sanitize.rs b/tools/boss/engine/worker-policy/src/sanitize.rs
+index 4c77cccb99..49cce12790 100644
+--- a/tools/boss/engine/worker-policy/src/sanitize.rs
++++ b/tools/boss/engine/worker-policy/src/sanitize.rs
+@@ -234,6 +234,8 @@ pub fn sanitize_event_for_worker(event: FrontendEvent) -> FrontendEvent {
+         | FrontendEvent::WorkerContextResult { .. }
+         | FrontendEvent::PrStatusResult { .. }
+         | FrontendEvent::PrBodyResult { .. }
++        | FrontendEvent::CoordinatorHandoffResult { .. }
++        | FrontendEvent::CoordinatorHandoffSet { .. }
+         | FrontendEvent::UnpopulateProjectResult { .. }
+         | FrontendEvent::FeatureFlagsList { .. }
+         | FrontendEvent::FeatureFlagSet { .. }
+diff --git a/tools/boss/engine/worker-policy/src/tests.rs b/tools/boss/engine/worker-policy/src/tests.rs
+index 3a45b958f6..27ed5523b5 100644
+--- a/tools/boss/engine/worker-policy/src/tests.rs
++++ b/tools/boss/engine/worker-policy/src/tests.rs
+@@ -324,6 +324,10 @@ fn coordinator_verbs_stay_closed() {
+             expected_spawn_token: "token".into(),
+             reason: CoordinatorRecreateReason::OperatorReset,
+         },
++        FrontendRequest::GetCoordinatorHandoff,
++        FrontendRequest::SetCoordinatorHandoff {
++            body: "- greyarea is down".into(),
++        },
+     ] {
+         let denial = assert_denied(request);
+         assert_eq!(denial.reason, WorkerTierDenialReason::CoordinatorOnly);
+diff --git a/tools/boss/protocol/src/types.rs b/tools/boss/protocol/src/types.rs
+index c81b7dca5e..8c1208610c 100644
+--- a/tools/boss/protocol/src/types.rs
++++ b/tools/boss/protocol/src/types.rs
+@@ -30,6 +30,7 @@ mod ci;
+ mod comment;
+ mod common;
+ mod context;
++mod coordinator_handoff;
+ mod cost_report;
+ mod decision;
+ mod dependency;
+@@ -59,6 +60,7 @@ pub use ci::*;
+ pub use comment::*;
+ pub use common::*;
+ pub use context::*;
++pub use coordinator_handoff::*;
+ pub use cost_report::*;
+ pub use decision::*;
+ pub use dependency::*;
+diff --git a/tools/boss/protocol/src/types/coordinator_handoff.rs b/tools/boss/protocol/src/types/coordinator_handoff.rs
+new file mode 100644
+index 0000000000..da09373cdd
+--- /dev/null
++++ b/tools/boss/protocol/src/types/coordinator_handoff.rs
+@@ -0,0 +1,33 @@
++//! Coordinator session handoff: the small, operator-facing summary the
++//! outgoing coordinator session writes so the incoming session does not
++//! start from zero after a restart (Claude Code update, app restart,
++//! crash, restart ceiling).
++
++use serde::{Deserialize, Serialize};
++
++/// The stored coordinator handoff as the engine will hand it to a
++/// `boss handoff show` caller. Coordinator-private state: it lives in the
++/// engine's own database, never in a repo.
++///
++/// `written_by_current_session` is the staleness signal a reader needs
++/// most: `true` means the live coordinator session (the one whose spawn
++/// token the engine currently records) wrote this handoff itself, so it
++/// reflects that session's own knowledge; `false` means it was written by
++/// an earlier session and everything in it predates the current one.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
++#[builder(on(String, into))]
++pub struct CoordinatorHandoffView {
++    /// Seconds between `written_at` and the moment the engine answered.
++    pub age_secs: i64,
++    /// The handoff text, verbatim as written.
++    pub body: String,
++    /// Spawn token of the coordinator session that wrote this handoff.
++    pub writer_spawn_token: String,
++    /// Unix epoch seconds at which the handoff was written.
++    pub written_at: i64,
++    /// `written_at` rendered as an ISO-8601 UTC timestamp, for humans.
++    pub written_at_iso8601: String,
++    /// Whether the session whose spawn token the engine currently records
++    /// is the writer. See the type-level doc.
++    pub written_by_current_session: bool,
++}
+diff --git a/tools/boss/protocol/src/wire.rs b/tools/boss/protocol/src/wire.rs
+index 8b6093e2c4..15c5928488 100644
+--- a/tools/boss/protocol/src/wire.rs
++++ b/tools/boss/protocol/src/wire.rs
+@@ -13,19 +13,19 @@ use crate::types::{
+     AddDependencyInput, AnswerAgentRun, Attention, AttentionGroup, AttentionMerge, Automation,
+     AutomationDedupSuppression, AutomationPatch, AutomationRun, BackgroundWorkItem, BoardDropTarget, CiBudgetSnapshot,
+     CiRemediation, CommentAnchor, CommentThreadEntry, CommentWithThread, CommentsBannerState, ConflictHotspotReport,
+-    ConflictResolution, CreateAttentionInput, CreateAttentionItemInput, CreateAutomationInput, CreateChoreInput,
+-    CreateCommentInput, CreateDecisionInput, CreateExecutionInput, CreateInvestigationInput, CreateManyChoresInput,
+-    CreateManyTasksInput, CreateProductInput, CreateProjectInput, CreateRevisionInput, CreateRunInput, CreateTaskInput,
+-    Decision, DeferredScopeAttention, DependencyFilter, DesignDocContent, DesignDocTreeState, DispatchAdmission,
+-    DriverQuotaSnapshot, DriverTrafficSplit, EditorialAction, EngineAttemptListEntry, FollowupMemberOverride,
+-    GitHubAuthStateDto, LinkExternalRefInput, ListDependenciesInput, PrBodyView, PrStatusView, PrWorkItemMatch,
+-    ProbeDeliveryExpectation, ProbeDeliveryState, ProbeInterruptOutcome, Product, Project, ProposalKind, ProposalState,
+-    ProposalSubmissionError, RemoveDependencyInput, RequestExecutionInput, ResolveProjectDesignDocOutput,
+-    ResolvedComment, ReviseDocInput, ReviseDocOutcome, SelectedProductState, SetProductEditorialRulesInput,
+-    SetProductExternalTrackerInput, SetProjectDesignDocInput, SetTaskDocPointerInput, Task, TaskRuntime,
+-    TranscriptSegment, WorkAttachment, WorkAttentionItem, WorkComment, WorkExecution, WorkItem, WorkItemDependency,
+-    WorkItemDependencyDetail, WorkItemDependencyView, WorkItemPatch, WorkRun, WorkerContextBundle, WorkerProposal,
+-    WorkerTierDenial,
++    ConflictResolution, CoordinatorHandoffView, CreateAttentionInput, CreateAttentionItemInput, CreateAutomationInput,
++    CreateChoreInput, CreateCommentInput, CreateDecisionInput, CreateExecutionInput, CreateInvestigationInput,
++    CreateManyChoresInput, CreateManyTasksInput, CreateProductInput, CreateProjectInput, CreateRevisionInput,
++    CreateRunInput, CreateTaskInput, Decision, DeferredScopeAttention, DependencyFilter, DesignDocContent,
++    DesignDocTreeState, DispatchAdmission, DriverQuotaSnapshot, DriverTrafficSplit, EditorialAction,
++    EngineAttemptListEntry, FollowupMemberOverride, GitHubAuthStateDto, LinkExternalRefInput, ListDependenciesInput,
++    PrBodyView, PrStatusView, PrWorkItemMatch, ProbeDeliveryExpectation, ProbeDeliveryState, ProbeInterruptOutcome,
++    Product, Project, ProposalKind, ProposalState, ProposalSubmissionError, RemoveDependencyInput,
++    RequestExecutionInput, ResolveProjectDesignDocOutput, ResolvedComment, ReviseDocInput, ReviseDocOutcome,
++    SelectedProductState, SetProductEditorialRulesInput, SetProductExternalTrackerInput, SetProjectDesignDocInput,
++    SetTaskDocPointerInput, Task, TaskRuntime, TranscriptSegment, WorkAttachment, WorkAttentionItem, WorkComment,
++    WorkExecution, WorkItem, WorkItemDependency, WorkItemDependencyDetail, WorkItemDependencyView, WorkItemPatch,
++    WorkRun, WorkerContextBundle, WorkerProposal, WorkerTierDenial,
+ };
+ 
+ /// Outcome of the live `getQueue` smoke check `boss engine trunk status`
+@@ -790,6 +790,15 @@ pub enum FrontendRequest {
+         attempt_id: String,
+     },
+ 
++    /// Read-only: the stored coordinator session handoff (see
++    /// [`CoordinatorHandoffView`]), or `None` when no coordinator session
++    /// has ever written one. Backs `boss handoff show`. Replies with
++    /// [`FrontendEvent::CoordinatorHandoffResult`]; a stored handoff that
++    /// cannot be decoded is a [`FrontendEvent::WorkError`], never an empty
++    /// success — "nothing stored" and "stored but unreadable" are
++    /// different states and the caller must be able to tell them apart.
++    GetCoordinatorHandoff,
++
+     /// Cost recorded in `[since_epoch_s, until_epoch_s)`, broken down
+     /// by execution kind, model, reasoning mode, and effort level.
+     /// Read-only; backs `boss cost window`. `estimate_usd` requests
+@@ -2173,6 +2182,18 @@ pub enum FrontendRequest {
+         budget: Option<i64>,
+     },
+ 
++    /// Replace the coordinator session handoff with `body`. Written by the
++    /// coordinator session itself (`boss handoff write`), never
++    /// synthesized by the engine. The engine stamps the write with the
++    /// current time and the writing session's spawn token, which is what
++    /// lets the next session judge staleness. Rejected with
++    /// [`FrontendEvent::WorkError`] when `body` is blank or exceeds the
++    /// engine's size cap — a handoff is a brief, not a transcript. Replies
++    /// with [`FrontendEvent::CoordinatorHandoffSet`].
++    SetCoordinatorHandoff {
++        body: String,
++    },
++
+     /// Set the interactive-pool ("Bridge Crew" + "Lower Decks") concurrency
+     /// cap that `drain_ready_queue` enforces separately from the underlying
+     /// 16-slot main worker pool (see `MAX_CONCURRENT_INTERACTIVE_WORKERS`).
+diff --git a/tools/boss/protocol/src/wire/events.rs b/tools/boss/protocol/src/wire/events.rs
+index 5ff306421a..2dc7cc8d42 100644
+--- a/tools/boss/protocol/src/wire/events.rs
++++ b/tools/boss/protocol/src/wire/events.rs
+@@ -1057,6 +1057,17 @@ pub enum FrontendEvent {
+     PrBodyResult {
+         body: PrBodyView,
+     },
++    /// Reply for [`FrontendRequest::GetCoordinatorHandoff`]. `handoff` is
++    /// `None` only when no coordinator session has ever written one; a
++    /// stored-but-undecodable handoff is reported as `WorkError` instead.
++    CoordinatorHandoffResult {
++        handoff: Option<CoordinatorHandoffView>,
++    },
++    /// Reply for [`FrontendRequest::SetCoordinatorHandoff`]: the handoff
++    /// as persisted, stamped with the write time and writer session.
++    CoordinatorHandoffSet {
++        handoff: CoordinatorHandoffView,
++    },
+     /// Response to [`FrontendRequest::UnpopulateProject`]. `deleted`
+     /// carries the ids of tasks soft-deleted; `preserved` carries the
+     /// tasks that already had an execution (released and dispatched)
+diff --git a/tools/boss/protocol/src/wire/frontend_event_wire_tests.rs b/tools/boss/protocol/src/wire/frontend_event_wire_tests.rs
+index cefe92352b..f6598004d1 100644
+--- a/tools/boss/protocol/src/wire/frontend_event_wire_tests.rs
++++ b/tools/boss/protocol/src/wire/frontend_event_wire_tests.rs
+@@ -40,6 +40,17 @@ struct TagCase {
+ // the wire test needs — a real id string, a real enum discriminant — never a
+ // full realistic row.
+ 
++fn coordinator_handoff() -> CoordinatorHandoffView {
++    CoordinatorHandoffView::builder()
++        .age_secs(240)
++        .body("- greyarea is shut down")
++        .writer_spawn_token("token-a")
++        .written_at(1747000000)
++        .written_at_iso8601("2025-05-11T22:26:40Z")
++        .written_by_current_session(true)
++        .build()
++}
++
+ fn product() -> Product {
+     Product::builder()
+         .id("prod_1")
+@@ -1441,6 +1452,20 @@ fn tag_cases() -> Vec<TagCase> {
+             },
+             expected_tag: "pr_body_result",
+         },
++        TagCase {
++            label: "CoordinatorHandoffResult",
++            event: FrontendEvent::CoordinatorHandoffResult {
++                handoff: Some(coordinator_handoff()),
++            },
++            expected_tag: "coordinator_handoff_result",
++        },
++        TagCase {
++            label: "CoordinatorHandoffSet",
++            event: FrontendEvent::CoordinatorHandoffSet {
++                handoff: coordinator_handoff(),
++            },
++            expected_tag: "coordinator_handoff_set",
++        },
+         TagCase {
+             label: "WorkerTierDenied",
+             event: FrontendEvent::WorkerTierDenied {
+@@ -2045,6 +2070,8 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
+         | FrontendEvent::WorkerContextResult { .. }
+         | FrontendEvent::PrStatusResult { .. }
+         | FrontendEvent::PrBodyResult { .. }
++        | FrontendEvent::CoordinatorHandoffResult { .. }
++        | FrontendEvent::CoordinatorHandoffSet { .. }
+         | FrontendEvent::WorkerTierDenied { .. }
+         | FrontendEvent::UnpopulateProjectResult { .. }
+         | FrontendEvent::FeatureFlagsList { .. }

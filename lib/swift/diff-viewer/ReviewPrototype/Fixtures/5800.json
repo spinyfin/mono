@@ -1,0 +1,265 @@
+{
+  "number": 5800,
+  "size": "Small",
+  "title": "Make the agent clock flag take effect in open windows",
+  "introduction": "The agent clock flag (`coordinator_chat_agent_status_clock`) was added in PR #5680. It controls how the running-time labels next to agents are updated. It was meant to work in windows that were already open, but changing it from the command line had no effect there until the app reconnected. This PR makes the engine tell the app as soon as the flag changes.",
+  "guideSource": "Hand-written from the merged PR #5800 diff; no existing guide fixture.",
+  "passages": [
+    {
+      "id": "delivery",
+      "title": "Add the flag to the notification list",
+      "prose": "When a flag changes, the engine checks a list to decide whether to tell the app. This flag was missing, so the PR adds it. It also corrects the flag's description, which left out one of the two places the labels appear.",
+      "summary": "Tell the app when the agent clock flag changes.",
+      "explanation": "`push_app_consumed_flag` runs after every flag change. It sends the app a fresh list of flag values, but only for the flags named in its `matches!` list. `COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG` was not in that list, so the engine saved the new value and the app did not hear about it. The PR adds the missing line.\n\nThe second excerpt is the flag's definition. It is on by default (`default_enabled: true`). Turning it off brings back `TimelineView`, which the labels used before PR #5680; both update once a second. The description now names both places the labels appear: open chat panels and worker conversation panes.",
+      "context": "The app keeps its own copy of the flag values and updates it only when this message arrives. Nothing changes in the app itself: it already switched the labels when it was told about the flag.",
+      "path": "tools/boss/engine/app/src/app/engine_meta.rs",
+      "key": "COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG",
+      "question": "Does this change how often the labels update?",
+      "answer": "No. Both ways of updating the labels already existed, and both update once a second. This PR only makes sure the app is told when the flag changes.",
+      "request": "Also check that an open worker conversation pane is told about the flag change.",
+      "keyRanges": [
+        {
+          "path": "tools/boss/engine/app/src/app/engine_meta.rs",
+          "start": 1361,
+          "end": 1364
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/engine_meta.rs",
+          "start": 1369,
+          "end": 1379
+        },
+        {
+          "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+          "start": 6,
+          "end": 15
+        }
+      ],
+      "elsewhere": []
+    },
+    {
+      "id": "regression",
+      "title": "Test it from the command line",
+      "prose": "A new test turns the flag off and resets it from the command line, and checks that the app is told both times. It does not check that the labels on screen change.",
+      "summary": "Check that the app is told about both command-line changes.",
+      "explanation": "The new test is one line. It calls the existing helper `assert_cli_switch_reaches_app` with `COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG`; the other flags on the list already had the same test.\n\nThe helper connects an app, then sends two commands from a separate command-line connection: turn the flag off (`false`), then reset it to its default (`true`). After each one it checks the reply to the command line and the message the app received without asking for it.",
+      "context": "The app stays connected while the commands come from a different connection. That matters because a reply to the command line on its own would not show that the app was told. The test stops at the message; it does not draw any labels.",
+      "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+      "key": "cli_agent_status_clock_switch",
+      "question": "What does this test show?",
+      "answer": "That an open app is told when the flag is turned off from the command line, and again when it is reset. It does not check that the labels on screen change.",
+      "request": "Add a check that the labels switch to the new mode after the app is told.",
+      "keyRanges": [
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 24,
+          "end": 27
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 34,
+          "end": 54
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 65,
+          "end": 75
+        }
+      ],
+      "elsewhere": []
+    }
+  ],
+  "annotations": [
+    {
+      "id": "COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG",
+      "name": "COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG",
+      "value": "On by default · labels update once a second",
+      "meaning": "The agent clock flag. On: running-time labels use one shared clock. Off: they use TimelineView, as before PR #5680.",
+      "definition": {
+        "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+        "line": 3,
+        "text": "pub const COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG: &str = \"coordinator_chat_agent_status_clock\";"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/app/src/app/engine_meta.rs",
+          "start": 1369,
+          "end": 1379
+        },
+        {
+          "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+          "start": 6,
+          "end": 15
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 24,
+          "end": 27
+        }
+      ]
+    },
+    {
+      "id": "default_enabled",
+      "name": "default_enabled",
+      "value": "true",
+      "meaning": "The flag is on unless someone turns it off, so resetting it can change its value too, and the app must be told.",
+      "definition": {
+        "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+        "line": 13,
+        "text": "    default_enabled: true,"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+          "start": 6,
+          "end": 15
+        }
+      ]
+    },
+    {
+      "id": "capability_id",
+      "name": "capability_id",
+      "value": "None",
+      "meaning": "The flag does not wait for any other capability to be available.",
+      "definition": {
+        "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+        "line": 14,
+        "text": "    capability_id: None,"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+          "start": 6,
+          "end": 15
+        }
+      ]
+    },
+    {
+      "id": "assert_cli_switch_reaches_app",
+      "name": "assert_cli_switch_reaches_app",
+      "value": "Turns the flag off, then resets it",
+      "meaning": "Connects one app, changes the flag from a separate command-line connection, and checks both the reply and the message the app receives.",
+      "definition": {
+        "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+        "line": 34,
+        "text": "async fn assert_cli_switch_reaches_app(name: &str) {"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 24,
+          "end": 27
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 34,
+          "end": 54
+        }
+      ]
+    },
+    {
+      "id": "expected",
+      "name": "expected",
+      "value": "false after turning off; true after reset",
+      "meaning": "The value the app should receive after each command.",
+      "definition": {
+        "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+        "line": 38,
+        "text": "    for (request, expected) in ["
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 34,
+          "end": 54
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 65,
+          "end": 75
+        }
+      ]
+    },
+    {
+      "id": "push",
+      "name": "push",
+      "value": "A message the app did not ask for",
+      "meaning": "The message that was missing for this flag. It has no request id because the app sent no request.",
+      "definition": {
+        "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+        "line": 68,
+        "text": "        let push = app.queue.lock().unwrap().pop_front().expect(\"live app flag update\");"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 65,
+          "end": 75
+        }
+      ]
+    },
+    {
+      "id": "app",
+      "name": "app",
+      "value": "One connected app",
+      "meaning": "Stays connected for both commands, which shows the app does not need to reconnect.",
+      "definition": {
+        "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+        "line": 36,
+        "text": "    let app = make_session_sink();"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+          "start": 6,
+          "end": 15
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 34,
+          "end": 54
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+          "start": 65,
+          "end": 75
+        }
+      ]
+    },
+    {
+      "id": "MERGE_REQUEST_STATE_RECONCILIATION_FLAG",
+      "name": "MERGE_REQUEST_STATE_RECONCILIATION_FLAG",
+      "value": "On by default",
+      "meaning": "Another flag already on the notification list.",
+      "definition": {
+        "path": "tools/boss/engine/feature-flags/src/flags/merge_request_state_reconciliation.rs",
+        "line": 3,
+        "text": "pub const MERGE_REQUEST_STATE_RECONCILIATION_FLAG: &str = \"merge_request_state_reconciliation\";"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/app/src/app/engine_meta.rs",
+          "start": 1361,
+          "end": 1364
+        }
+      ]
+    },
+    {
+      "id": "COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG",
+      "name": "COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG",
+      "value": "On by default",
+      "meaning": "Another flag already on the notification list. It controls combining refreshes after rejected work-tree updates.",
+      "definition": {
+        "path": "tools/boss/engine/feature-flags/src/flags/coalesce_rejected_work_tree_refetch.rs",
+        "line": 3,
+        "text": "pub const COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG: &str = \"coalesce_rejected_work_tree_refetch\";"
+      },
+      "uses": [
+        {
+          "path": "tools/boss/engine/app/src/app/engine_meta.rs",
+          "start": 1369,
+          "end": 1379
+        }
+      ]
+    }
+  ]
+}

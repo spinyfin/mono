@@ -106,6 +106,9 @@ public struct DiffFile: Sendable {
     let newContentBacking: FullContentBacking
     /// True when all sides that exist for this file have complete, verified UTF-8 content.
     public let hasCompleteContents: Bool
+    /// Selected lines from a verified diff. Omitted regions may contain changes,
+    /// so they cannot be expanded as unchanged context.
+    public internal(set) var isExcerpt = false
 
     public func hasFullContent(for side: DiffSide) -> Bool {
         switch side {

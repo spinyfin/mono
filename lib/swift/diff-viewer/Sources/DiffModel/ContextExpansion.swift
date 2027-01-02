@@ -256,7 +256,7 @@ extension DiffFile {
     /// True when hidden unchanged lines can be named from a verified old side.
     /// Complete added and deleted patches already show every line.
     package var canRevealHiddenContext: Bool {
-        error == nil && !isBinary && unavailable == nil && !hunks.isEmpty
+        error == nil && !isBinary && !isExcerpt && unavailable == nil && !hunks.isEmpty
             && id.oldPath != nil && baseRejection == nil
             && !PatchApplier.isCompleteAddedPatch(status: status, isBinary: isBinary, error: error,
                                                   unavailable: unavailable, hunks: hunks)

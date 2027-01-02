@@ -1,0 +1,31 @@
+{
+  "additions": 8,
+  "baseRefOid": "0795762f71cf8ba0b9411d29dbedbfc8965f7989",
+  "changedFiles": 3,
+  "deletions": 1,
+  "files": [
+    {
+      "path": "tools/boss/engine/app/src/app/engine_meta.rs",
+      "additions": 1,
+      "deletions": 0,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/engine/app/src/app/merge_reconciliation_flag_tests.rs",
+      "additions": 5,
+      "deletions": 0,
+      "changeType": "MODIFIED"
+    },
+    {
+      "path": "tools/boss/engine/feature-flags/src/flags/coordinator_chat_agent_status_clock.rs",
+      "additions": 2,
+      "deletions": 1,
+      "changeType": "MODIFIED"
+    }
+  ],
+  "headRefOid": "fbf673f2991c59f8975f7dc26b0ee3d85c74cb14",
+  "mergeCommit": { "oid": "9a57e4b59f1fa7d882b8991011c3652d20c36273" },
+  "mergedAt": "2026-12-29T21:32:00Z",
+  "number": 5800,
+  "title": "Propagate agent status clock flag changes to connected apps"
+}

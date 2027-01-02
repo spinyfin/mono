@@ -255,6 +255,20 @@ The new side of a patched file is derived from the base and the patch, never tak
 bazel test //lib/swift/diff-viewer/...
 ```
 
+### Selected excerpts
+
+`completeDocument.excerpt(patch:)` projects selected lines from a document whose
+full contents have already been verified. Supply a patch with the original file
+paths, side line numbers, text and change kinds. It returns `nil` if a file lacks
+complete contents, a displayed line differs, or an edit was not in the original
+diff. The result retains both complete sides for whole-file syntax highlighting,
+even when omitted earlier edits shifted the selected lines.
+
+Each resulting `DiffFile` has `isExcerpt == true`. Its omitted regions cannot
+expand as unchanged context, since they may contain other edits. A host should
+provide navigation to the complete diff. Ordinary documents keep their existing
+context expansion and contents validation.
+
 ### Demo
 
 `diff_viewer_demo` renders a diff, with syntax colour, to PNG, or benchmarks the viewer on a patch, from a window that is never presented.
