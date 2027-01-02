@@ -162,9 +162,21 @@ const WORKER_EDITOR_NOOP: &str = "false";
 /// blocks the spawn, because the worker still functions with ordinary Bazel
 /// output.
 fn sync_agent_bazel_config<S: WorkerSpawner + ?Sized>(spawner: &S, workspace_path: &Path, run_id: &str) {
-    match boss_engine_worker_bin::agent_bazelrc::sync_agent_bazelrc(
+    let priority = spawner
+        .work_db()
+        .and_then(|db| {
+            db.get_execution(run_id)
+                .ok()
+                .and_then(|execution| db.get_work_item(&execution.work_item_id).ok())
+        })
+        .and_then(|item| match item {
+            crate::protocol::WorkItem::Task(task) | crate::protocol::WorkItem::Chore(task) => Some(task.priority),
+            _ => None,
+        });
+    match boss_engine_worker_bin::agent_bazelrc::sync_agent_bazelrc_with_priority(
         workspace_path,
         spawner.agent_bazel_config_enabled(),
+        priority.as_deref().unwrap_or("medium"),
     ) {
         Ok(outcome) => tracing::debug!(run_id, ?outcome, "spawn_flow: synced agent bazel config"),
         Err(err) => tracing::warn!(

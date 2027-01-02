@@ -314,19 +314,23 @@ The workers compile with the same host C toolchain the agents use (the C/C++ too
 
 The remote workers serve every build, and when they are busy an action waits in the hub's queue. A build someone is waiting for, or one that delays others, should get a worker first. These are all the levels:
 
-| Priority | Build                                   | Sent by                                                                                                    |
-| -------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| 40       | One the repo owner explicitly asked for | `--config=requested`, passed by hand (see below)                                                           |
-| 30       | A fix for a broken `main`               | Nothing yet. Reserved for the merge manager; `CI_REMOTE_PRIORITY_BROKEN_MAIN_FIX` in `remote-execution.sh` |
-| 20       | `merge-queue`                           | CI: `BUILDKITE_GITHUB_EVENT=merge_group`, or a branch under `gh-readonly-queue/` or `trunk-merge/`         |
-| 20       | `pull-request-merge-requested`          | CI: a pull request carrying the `merge-requested` GitHub label when the step starts (see below)            |
-| 10       | `main-or-release`                       | CI: a tag, the default branch or a `release*` branch, with no pull request                                 |
-| 5        | `pull-request`                          | CI: everything else, including a branch whose pull request does not exist yet                              |
-| 0        | Anything that sends nothing             | A worker's or developer's own build                                                                        |
+| Priority | Build                                   | Sent by                                                                                            |
+| -------- | --------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| 40       | One the repo owner explicitly asked for | `--config=requested`, passed by hand (see below)                                                   |
+| 30       | `pull-request-critical`                 | CI: a PR carrying `critical-priority`; urgent work uses the broken-main-fix level                  |
+| 20       | `merge-queue`                           | CI: `BUILDKITE_GITHUB_EVENT=merge_group`, or a branch under `gh-readonly-queue/` or `trunk-merge/` |
+| 20       | `pull-request-merge-requested`          | CI: a pull request carrying the `merge-requested` GitHub label when the step starts (see below)    |
+| 15       | `pull-request-high`                     | CI: a PR carrying `high-priority`                                                                  |
+| 10       | `main-or-release`                       | CI: a tag, the default branch or a `release*` branch, with no pull request                         |
+| 5        | `pull-request`                          | CI: everything else, including a branch whose pull request does not exist yet                      |
+| 3        | High or critical worker work            | Engine-written `.boss-agent.bazelrc` at worker launch                                              |
+| 0        | Anything that sends nothing             | A worker's or developer's own build                                                                |
 
 For the CI levels, `remote-execution.sh` sends `--remote_execution_priority=<n>` in `CI_BAZEL_FLAGS`, on Linux and macOS alike.
 
 **Pull requests with an active merge request (`merge-requested`).** When the repo owner presses Merge, the Boss engine adds the `merge-requested` label on GitHub (and removes it when the merge request ends for any reason, reconciling on merge-poller passes so failed calls, crashes, and task changes self-heal). When a CI step starts for a pull-request build (numeric `BUILDKITE_PULL_REQUEST`, not `ui`/`api`/`schedule`), `remote-execution.sh` reads the live labels with `gh api repos/<owner>/<repo>/issues/<pr>/labels?per_page=100` (using the agents' existing `gh` credential; bounded by `CI_REMOTE_MERGE_REQUEST_LABEL_TIMEOUT_SECS`, default 10 s). It deliberately does **not** read `BUILDKITE_PULL_REQUEST_LABELS`, because Buildkite freezes that variable when the build is created; reading live also catches a Merge press shortly after a push. A build already running keeps its priority. If the labels cannot be read, the step logs the reason to stderr, uses ordinary `pull-request` priority (5), and does not fail. `clippy-manual-targets.sh` calls `ci_remote_build_type` directly without hitting GitHub, so marked PRs keep `--keep_going` like ordinary PR builds.
+
+**Work priority.** The engine maintains `high-priority` and `critical-priority` from the bound work item's priority. The default-on `work_priority_labels` kill switch controls these labels; turning it off removes tracked labels. Reconciliation reuses merge-label persistence, retries, and the merge poller's existing label observations. It adds no GitHub reads and one write per label added or removed (two when changing between high and critical); failed writes retry with the existing backoff. CI uses the same single live label read for all three labels: critical wins over merge-requested, which wins over high. Unreadable labels still use 5. Worker launches write 3 for high/critical work through the existing `agent_bazel_config` switch, and clear the boost for subsequent ordinary work in the same workspace. Running builds keep their priority. Neither path selects `--config=requested`.
 
 On `flunge/mono`, Buildkite's GitHub provider setting `provider.settings.build_pull_request_labels_changed` is `false` (and `cancel_running_branch_builds` is `false`), so adding or removing `merge-requested` neither starts a new build nor cancels a running one. Keep `build_pull_request_labels_changed` set to `false`.
 

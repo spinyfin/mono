@@ -535,6 +535,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: attachments::migrate_caption_replay_key,
         },
         Migration {
+            id: "20270102_0745_work_priority_labels".into(),
+            apply: crate::merge::work_priority_label::migrate,
+        },
+        Migration {
             id: "20261229_0431_worker_stops".into(),
             apply: execution::worker_stops::migrate,
         },
