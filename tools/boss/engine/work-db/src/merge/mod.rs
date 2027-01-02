@@ -26,7 +26,7 @@ pub(crate) mod review_hold_withdrawal;
 pub use board_merge_facts::BoardMergeFacts;
 pub use broken_main_test_exception::{
     BrokenMainApprovalOutcome, BrokenMainEvidence, BrokenMainEvidenceSource, BrokenMainTestException,
-    CandidateCiRemediation, CandidateMainRedWait,
+    CandidateCiRemediation, CandidateMainRedWait, RecordBrokenMainException,
 };
 pub use merge_conflict_merging::human_reason as human_conflict_stop_reason;
 pub use merge_evidence::{MergeEvidence, MergeObservation};

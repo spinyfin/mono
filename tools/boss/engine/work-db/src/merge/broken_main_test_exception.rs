@@ -149,6 +149,57 @@ fn parse_epoch_col(raw: &str) -> i64 {
     raw.trim().parse::<i64>().unwrap_or(0)
 }
 
+/// Parse a timestamp column stored as Unix epoch seconds, RFC 3339, or SQLite
+/// UTC `YYYY-MM-DD HH:MM:SS[.f]`.
+pub fn parse_epoch_or_rfc3339(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(epoch) = trimmed.parse::<i64>() {
+        return Some(epoch);
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp());
+    }
+    chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S"))
+        .ok()
+        .map(|ndt| ndt.and_utc().timestamp())
+}
+
+/// Return `true` when a review batch timestamp predates `exc_created_at` (or
+/// cannot be parsed), meaning the batch could not have been prompted with the
+/// exception's checklist and evidence.
+pub fn batch_predates_exception(batch_created_at: &str, exc_created_at: i64) -> bool {
+    match parse_epoch_or_rfc3339(batch_created_at) {
+        Some(batch_epoch) => batch_epoch < exc_created_at,
+        None => true,
+    }
+}
+
+/// Arguments for [`WorkDb::record_broken_main_test_exception_awaiting_review`].
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
+pub struct RecordBrokenMainException {
+    pub intent_id: String,
+    pub approved_head_sha: String,
+    pub head_sha: String,
+    pub out_of_scope_files: Vec<String>,
+    pub tests: Vec<String>,
+    pub evidence: Vec<BrokenMainEvidence>,
+    pub comparison: Option<MergeRepairComparison>,
+}
+
+/// Result of reading the latest completed pre-merge verdict for an exception.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LatestExceptionVerdict {
+    /// No completed pre-merge batch created at or after the exception exists yet.
+    NotYetReviewed,
+    /// A post-exception batch completed with this confirmation flag value.
+    Verdict(Option<bool>),
+}
+
 fn map_remediation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateCiRemediation> {
     let created_raw: String = row.get(9)?;
     Ok(CandidateCiRemediation {
@@ -233,30 +284,50 @@ fn verdict_broken_main_approved_in(conn: &Connection, batch_id: &str) -> Result<
         .and_then(serde_json::Value::as_bool))
 }
 
-/// Check the stored verdict of `batch_id` (if known) when approving a
-/// broken-main test-fix exception from settlement.
+pub(crate) fn batch_created_at_in(conn: &Connection, batch_id: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT created_at FROM pr_review_batches WHERE id = ?1",
+        [batch_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// Check the stored verdict of the latest completed pre-merge batch for
+/// `(work_item_id, head_sha)`. When `min_created_at` is provided, batches
+/// created before that timestamp are ignored so a pre-exception batch is
+/// treated as not yet reviewed rather than rejected.
 pub(crate) fn latest_verdict_broken_main_approved_in(
     conn: &Connection,
     work_item_id: &str,
     head_sha: &str,
-) -> Result<Option<bool>> {
-    let batch_id: Option<String> = conn
-        .query_row(
-            "SELECT id FROM pr_review_batches
-              WHERE cycle_root_id = ?1
-                AND phase = 'pre_merge'
-                AND target_sha = ?2
-                AND status = 'completed'
-              ORDER BY generation DESC, created_at DESC
-              LIMIT 1",
-            params![work_item_id, head_sha.trim()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    match batch_id {
-        Some(id) => verdict_broken_main_approved_in(conn, &id),
-        None => Ok(None),
+    min_created_at: Option<i64>,
+) -> Result<LatestExceptionVerdict> {
+    let mut stmt = conn.prepare(
+        "SELECT id, created_at FROM pr_review_batches
+          WHERE cycle_root_id = ?1
+            AND phase = 'pre_merge'
+            AND target_sha = ?2
+            AND status = 'completed'
+          ORDER BY generation DESC, created_at DESC",
+    )?;
+    let candidates: Vec<(String, String)> = stmt
+        .query_map(params![work_item_id, head_sha.trim()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, created_at) in candidates {
+        if let Some(exc_created_at) = min_created_at
+            && batch_predates_exception(&created_at, exc_created_at)
+        {
+            continue;
+        }
+        return Ok(LatestExceptionVerdict::Verdict(verdict_broken_main_approved_in(
+            conn, &id,
+        )?));
     }
+    Ok(LatestExceptionVerdict::NotYetReviewed)
 }
 
 /// Approve or reject an active `awaiting_review` broken-main test-fix exception
@@ -478,14 +549,11 @@ impl WorkDb {
         collect_rows(rows)
     }
 
-    /// Return recent `ci_main_red_waits` rows (including recently resolved or
-    /// cleared waits) for `repo_slug` within `window_secs` of `reference_epoch`.
-    pub fn recent_main_red_waits_for_repo(
-        &self,
-        repo_slug: &str,
-        window_secs: i64,
-        reference_epoch: i64,
-    ) -> Result<Vec<CandidateMainRedWait>> {
+    /// Return candidate `ci_main_red_waits` rows (including resolved or cleared
+    /// waits) for `repo_slug`. Wait lifecycle timestamps (`updated_at`) are NOT
+    /// used to filter recency; callers must validate the failing build's own
+    /// timestamp against the evidence window.
+    pub fn recent_main_red_waits_for_repo(&self, repo_slug: &str) -> Result<Vec<CandidateMainRedWait>> {
         let conn = self.connect()?;
         if !crate::schema_init::table_exists(&conn, "ci_main_red_waits")? {
             return Ok(Vec::new());
@@ -495,11 +563,10 @@ impl WorkDb {
                     status, created_at, updated_at
                FROM ci_main_red_waits
               WHERE LOWER(repo_slug) = LOWER(?1)
-                AND ABS(CAST(updated_at AS INTEGER) - ?2) <= ?3
-              ORDER BY CAST(updated_at AS INTEGER) DESC, id DESC
+              ORDER BY CAST(created_at AS INTEGER) DESC, id DESC
               LIMIT 20",
         )?;
-        let rows = stmt.query_map(params![repo_slug, reference_epoch, window_secs], |row| {
+        let rows = stmt.query_map(params![repo_slug], |row| {
             let created_raw: String = row.get(5)?;
             let updated_raw: String = row.get(6)?;
             Ok(CandidateMainRedWait {
@@ -517,19 +584,16 @@ impl WorkDb {
 
     /// Record an eligible broken-main test-fix exception and hold `intent_id`
     /// in `awaiting_delta_review` in a single transaction.
-    #[allow(clippy::too_many_arguments)]
     pub fn record_broken_main_test_exception_awaiting_review(
         &self,
-        intent_id: &str,
-        approved_head_sha: &str,
-        head_sha: &str,
-        out_of_scope_files: &[String],
-        tests: &[String],
-        evidence: &[BrokenMainEvidence],
-        comparison: Option<&MergeRepairComparison>,
+        record: &RecordBrokenMainException,
     ) -> Result<bool> {
-        let head = head_sha.trim();
-        if head.is_empty() || out_of_scope_files.is_empty() || tests.is_empty() || evidence.is_empty() {
+        let head = record.head_sha.trim();
+        if head.is_empty()
+            || record.out_of_scope_files.is_empty()
+            || record.tests.is_empty()
+            || record.evidence.is_empty()
+        {
             return Ok(false);
         }
         let mut conn = self.connect()?;
@@ -537,14 +601,14 @@ impl WorkDb {
         let Some(work_item_id): Option<String> = tx
             .query_row(
                 "SELECT work_item_id FROM merge_intents WHERE id = ?1 AND status = 'active'",
-                [intent_id],
+                [record.intent_id.as_str()],
                 |row| row.get(0),
             )
             .optional()?
         else {
             return Ok(false);
         };
-        let detail = reviewing_detail(tests, out_of_scope_files);
+        let detail = reviewing_detail(&record.tests, &record.out_of_scope_files);
         tx.execute(
             "INSERT INTO merge_intent_broken_main_exceptions
                 (intent_id, head_sha, approved_head_sha, out_of_scope_files_json, tests_json,
@@ -560,13 +624,13 @@ impl WorkDb {
                  rejection_reason = NULL,
                  decided_at = NULL",
             params![
-                intent_id,
+                record.intent_id,
                 head,
-                approved_head_sha,
-                serde_json::to_string(out_of_scope_files)?,
-                serde_json::to_string(tests)?,
-                serde_json::to_string(evidence)?,
-                comparison.map(serde_json::to_string).transpose()?,
+                record.approved_head_sha,
+                serde_json::to_string(&record.out_of_scope_files)?,
+                serde_json::to_string(&record.tests)?,
+                serde_json::to_string(&record.evidence)?,
+                record.comparison.as_ref().map(serde_json::to_string).transpose()?,
             ],
         )?;
         tx.execute(
@@ -576,7 +640,12 @@ impl WorkDb {
                     decided_head_sha = ?4,
                     fix_owed_since = NULL
               WHERE id = ?1 AND status = 'active'",
-            params![intent_id, MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, detail, head],
+            params![
+                record.intent_id,
+                MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW,
+                detail,
+                head
+            ],
         )?;
         tx.execute(
             "INSERT INTO merge_intent_review_attempts(intent_id, head_sha, attempts, last_attempt, error_class, detail)
@@ -587,7 +656,7 @@ impl WorkDb {
                  error_class = CASE WHEN error_class = 'delta_dispatch_error' THEN error_class ELSE ?3 END,
                  detail = CASE WHEN error_class = ?3 THEN detail ELSE '' END",
             params![
-                intent_id,
+                record.intent_id,
                 head,
                 crate::merge_intent_continuation::DELTA_REVIEW_ERROR_CLASS,
             ],
@@ -631,6 +700,16 @@ impl WorkDb {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    /// Return `true` when `batch_id` predates `exc_created_at` (or its
+    /// timestamp is missing or unparseable).
+    pub fn review_batch_predates_exception(&self, batch_id: &str, exc_created_at: i64) -> Result<bool> {
+        let conn = self.connect()?;
+        let Some(created_at) = batch_created_at_in(&conn, batch_id)? else {
+            return Ok(true);
+        };
+        Ok(batch_predates_exception(&created_at, exc_created_at))
     }
 
     /// Look up an active `awaiting_review` broken-main test-fix exception for

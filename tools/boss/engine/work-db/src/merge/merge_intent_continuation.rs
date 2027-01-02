@@ -1648,16 +1648,23 @@ impl WorkDb {
             return Ok(MergeIntentDeltaReviewStatus::NotDispatched);
         };
 
-        let batch_status: Option<String> = conn
+        let batch_row: Option<(String, String)> = conn
             .query_row(
-                "SELECT status FROM pr_review_batches WHERE id = ?1",
+                "SELECT status, created_at FROM pr_review_batches WHERE id = ?1",
                 [&batch_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        match batch_status.as_deref() {
+        match batch_row.as_ref().map(|(s, _)| s.as_str()) {
             Some("collecting" | "supervising" | "applying") => Ok(MergeIntentDeltaReviewStatus::InFlight { batch_id }),
             Some("completed") => {
+                if let Some((_, created_at)) = batch_row.as_ref()
+                    && let Some(exc) =
+                        crate::broken_main_test_exception::awaiting_exception_in(&conn, &intent.id, head)?
+                    && crate::broken_main_test_exception::batch_predates_exception(created_at, exc.created_at)
+                {
+                    return Ok(MergeIntentDeltaReviewStatus::NotDispatched);
+                }
                 let gate_outcome: Option<String> = conn
                     .query_row(
                         "SELECT gate_outcome FROM pr_review_verdicts WHERE batch_id = ?1 ORDER BY created_at DESC LIMIT 1",
@@ -1750,8 +1757,21 @@ impl WorkDb {
         else {
             return Ok(false);
         };
-        let approved_flag =
-            crate::broken_main_test_exception::latest_verdict_broken_main_approved_in(&tx, &work_item_id, head)?;
+        let awaiting_exc = crate::broken_main_test_exception::awaiting_exception_in(&tx, intent_id, head)?;
+        let approved_flag = match crate::broken_main_test_exception::latest_verdict_broken_main_approved_in(
+            &tx,
+            &work_item_id,
+            head,
+            awaiting_exc.as_ref().map(|e| e.created_at),
+        )? {
+            crate::broken_main_test_exception::LatestExceptionVerdict::NotYetReviewed => {
+                if awaiting_exc.is_some() {
+                    return Ok(false);
+                }
+                None
+            }
+            crate::broken_main_test_exception::LatestExceptionVerdict::Verdict(flag) => flag,
+        };
         let approved = approve_merge_intent_after_delta_review_in_tx(
             &tx,
             &mut pending,
@@ -2068,19 +2088,18 @@ pub(crate) fn approve_merge_intent_after_delta_review_in_tx(
     if has_open_revision || scope_hold_vetoes_approval_in(tx, work_item_id)? {
         return Ok(false);
     }
-    if let Some(exc) = crate::broken_main_test_exception::awaiting_exception_in(tx, &intent_id, head)? {
-        if broken_main_approved != Some(true) {
-            let _ = crate::broken_main_test_exception::finalize_on_clean_review_in_tx(
-                tx,
-                pending,
-                work_item_id,
-                &intent_id,
-                head,
-                broken_main_approved,
-            )?;
-            return Ok(false);
-        }
-        let _ = exc;
+    if crate::broken_main_test_exception::awaiting_exception_in(tx, &intent_id, head)?.is_some()
+        && broken_main_approved != Some(true)
+    {
+        let _ = crate::broken_main_test_exception::finalize_on_clean_review_in_tx(
+            tx,
+            pending,
+            work_item_id,
+            &intent_id,
+            head,
+            broken_main_approved,
+        )?;
+        return Ok(false);
     }
     let updated = tx.execute(
         "UPDATE merge_intents

@@ -1197,6 +1197,61 @@ async fn snapshot_recovery_off_failed_main_fetch_ends_as_missing_main_without_mo
 }
 
 #[tokio::test]
+async fn outside_scope_repair_that_reverses_owner_decision_ends_as_reversed_owner_decision() {
+    // Repair touches an out-of-scope test file (would normally be OutsideScope
+    // and eligible for the broken-main exception) AND reverses a recorded owner
+    // decision in an in-scope file. The real assess_for_ready_with_reviewer
+    // ordering must return ReversedOwnerDecision unconditionally.
+    let fetcher = ReadyTestFetcher {
+        before_diff: files_diff("base", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+b")]),
+        after_diff: files_diff(
+            "base",
+            &[
+                ("src/feature.rs", "@@ -1 +1 @@\n-a\n+c"),
+                ("src/other_test.rs", "@@ -1 +1 @@\n-x\n+y"),
+            ],
+        ),
+        main_diff: Ok(files_diff("base", &[])),
+        main_calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let model = reviewer_with_differences(
+        "needs_review",
+        "The fix reverted the owner decision while fixing an unrelated test.",
+        vec![difference(
+            DifferenceKind::ReversedOwnerDecision,
+            "Reverted exponential backoff chosen by owner",
+        )],
+        "Reverses the recorded owner decision to keep exponential backoff.",
+        &["src/feature.rs"],
+    );
+    let review = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
+        .with_lockfile_verification_enabled(|| false)
+        .with_main_snapshot_recovery_enabled(|| false);
+    let ctx = RepairReviewContext {
+        owner_decisions: vec!["Question: Keep exponential backoff? -> Owner answered: Yes".into()],
+    };
+    let decision = review
+        .assess_for_ready_with_reviewer(
+            &fetcher,
+            &model,
+            "https://github.com/acme/widget/pull/1",
+            "approved",
+            "repaired",
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let Decision::NeedsOwnerJudgement(escalation) = decision else {
+        panic!("expected ReversedOwnerDecision escalation, got {decision:?}");
+    };
+    assert_eq!(
+        escalation.ending.unwrap().reason,
+        boss_protocol::MergeRequestEndReason::ReversedOwnerDecision
+    );
+}
+
+#[tokio::test]
 async fn assess_for_ready_with_main_aware_disabled_uses_two_patch_review() {
     let fetcher = ReadyTestFetcher {
         before_diff: files_diff("base-old", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+b")]),

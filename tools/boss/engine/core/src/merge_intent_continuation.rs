@@ -44,6 +44,7 @@ pub(super) async fn assess_review_fix(
         RemediationSettleOptions {
             settle: SettleOptions::default(),
             remediation_diff_review: false,
+            broken_main_test_exception: false,
         },
     )
     .await
@@ -71,6 +72,14 @@ pub(super) async fn dispatch_delta_review_for_head(
         .await
     {
         Ok(ReviewBatchDispatch::ExistingBatch { batch, .. }) => {
+            if let Some(exc) = db.awaiting_broken_main_test_exception(&intent.id, head)?
+                && boss_work_db::broken_main_test_exception::batch_predates_exception(&batch.created_at, exc.created_at)
+            {
+                // This batch started before the exception was recorded and was
+                // never prompted with the exception checklist. Wait for it and
+                // its executions to become terminal so a new generation can run.
+                return Ok(Assessment::Unchanged);
+            }
             db.record_merge_intent_delta_review_batch(&intent.id, head, &batch.id)?;
             return Ok(Assessment::Unchanged);
         }
@@ -95,20 +104,38 @@ pub(super) async fn dispatch_delta_review_for_head(
                 "Delta review unexpectedly reported AlreadyReviewed",
             )?;
             if attempts >= MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS {
-                db.report_merge_intent_delta_review_failure(
-                    &intent.id,
-                    "Automatic repair review could not start: head reported already reviewed without a delta batch.",
-                )?;
+                if let Some(exc) = db.awaiting_broken_main_test_exception(&intent.id, head)? {
+                    let reason = format!(
+                        "Condition 3 not met: delta review could not start after {attempts} attempts (head reported already reviewed without a delta batch) to verify the out-of-scope broken-main test fix for {} (files: {}). Review these changes before requesting the merge again.",
+                        boss_work_db::broken_main_test_exception::format_names(&exc.tests),
+                        boss_work_db::broken_main_test_exception::format_names(&exc.out_of_scope_files),
+                    );
+                    let _ = db.reject_broken_main_test_exception_and_end(&intent.id, head, &reason)?;
+                } else {
+                    db.report_merge_intent_delta_review_failure(
+                        &intent.id,
+                        "Automatic repair review could not start: head reported already reviewed without a delta batch.",
+                    )?;
+                }
             }
             return Ok(Assessment::Progress);
         }
         Err(err) => {
             let attempts = db.record_merge_intent_delta_dispatch_error(&intent.id, head, &err.to_string())?;
             if attempts >= MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS {
-                db.report_merge_intent_delta_review_failure(
-                    &intent.id,
-                    &format!("Automatic repair review could not start after {attempts} attempts: {err}"),
-                )?;
+                if let Some(exc) = db.awaiting_broken_main_test_exception(&intent.id, head)? {
+                    let reason = format!(
+                        "Condition 3 not met: delta review could not start after {attempts} attempts ({err}) to verify the out-of-scope broken-main test fix for {} (files: {}). Review these changes before requesting the merge again.",
+                        boss_work_db::broken_main_test_exception::format_names(&exc.tests),
+                        boss_work_db::broken_main_test_exception::format_names(&exc.out_of_scope_files),
+                    );
+                    let _ = db.reject_broken_main_test_exception_and_end(&intent.id, head, &reason)?;
+                } else {
+                    db.report_merge_intent_delta_review_failure(
+                        &intent.id,
+                        &format!("Automatic repair review could not start after {attempts} attempts: {err}"),
+                    )?;
+                }
             }
             tracing::warn!(
                 work_item_id = %intent.work_item_id,
@@ -329,17 +356,12 @@ async fn assess_comparison(
                             &format!("{}\n{}", escalation.reason, escalation.detail),
                         )
                     });
-                    if note.reason == boss_protocol::MergeRequestEndReason::OutsideScope
+                    if options.broken_main_test_exception
+                        && note.reason == boss_protocol::MergeRequestEndReason::OutsideScope
                         && !note.files.is_empty()
-                        && let Some(assessment) = broken_main::try_start_broken_main_exception(
-                            db,
-                            intent,
-                            head,
-                            delta_review,
-                            &mut note,
-                            &broken_main::LiveMainTestEvidenceProbe,
-                        )
-                        .await?
+                        && let Some(assessment) =
+                            broken_main::try_start_broken_main_exception(db, intent, head, delta_review, &mut note)
+                                .await?
                     {
                         return Ok(assessment);
                     }

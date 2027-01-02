@@ -27,8 +27,10 @@ use serde_json::{Value, json};
 
 pub mod agent;
 mod binary;
+pub mod broken_main;
 mod diff_text;
 mod ending;
+pub mod flags;
 mod head_change;
 pub mod lockfile;
 mod patch;
@@ -409,6 +411,23 @@ impl LiveRepairReview {
             return Ok(ending);
         }
         if let Some(ending) = ending::outside_scope(&comparison) {
+            // Evaluate recorded owner decisions before returning OutsideScope
+            // so a broken-main test-fix exception can never bypass an
+            // unconditional ReversedOwnerDecision ending.
+            if !context.owner_decisions.is_empty()
+                && let Ok(decision) =
+                    assess_comparison_with_context_and_main_aware(&comparison, reviewer, context, renames, main_aware)
+                        .await
+                && matches!(
+                    &decision,
+                    Decision::NeedsOwnerJudgement(esc)
+                        if esc.ending.as_deref().is_some_and(|note| {
+                            note.reason == boss_protocol::MergeRequestEndReason::ReversedOwnerDecision
+                        })
+                )
+            {
+                return Ok(decision);
+            }
             return Ok(ending);
         }
         assess_comparison_with_context_and_main_aware(&comparison, reviewer, context, renames, main_aware).await

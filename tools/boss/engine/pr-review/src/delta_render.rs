@@ -671,7 +671,7 @@ fn render_remediation_delta_rereviewer_prompt(
     let (diff_step, embedded_section) = render_remediation_diff_sections(remediation_diff, rem, &pr_ref, repo_slug);
     let (broken_main_block, broken_main_schema_tail) = match rem.broken_main_test_exception.as_ref() {
         Some(exc) => (
-            render_broken_main_test_exception_block(exc),
+            render_broken_main_test_exception_block_for_role(exc, BrokenMainPromptRole::Verdict),
             ",\n  \"broken_main_test_fix_approved\": false",
         ),
         None => (String::new(), ""),
@@ -934,7 +934,7 @@ pub fn render_batch_remediation_scope_block(rem: &RemediationReviewContext, diff
     let broken_main_block = rem
         .broken_main_test_exception
         .as_ref()
-        .map(render_broken_main_test_exception_block)
+        .map(|exc| render_broken_main_test_exception_block_for_role(exc, BrokenMainPromptRole::Leaf))
         .unwrap_or_default();
     format!(
         "## Automatic merge-remediation diff scope — HARD BOUNDARY\n\
@@ -975,7 +975,7 @@ pub fn render_supervisor_remediation_scope_block(rem: &RemediationReviewContext)
     let broken_main_block = rem
         .broken_main_test_exception
         .as_ref()
-        .map(render_broken_main_test_exception_block)
+        .map(|exc| render_broken_main_test_exception_block_for_role(exc, BrokenMainPromptRole::Verdict))
         .unwrap_or_default();
     format!(
         "## Automatic merge-remediation consolidation scope — HARD BOUNDARY\n\
@@ -990,9 +990,24 @@ pub fn render_supervisor_remediation_scope_block(rem: &RemediationReviewContext)
     )
 }
 
-/// Render the mandatory broken-main test-fix exception checklist for delta
-/// reviewers and the consolidating supervisor.
-pub fn render_broken_main_test_exception_block(exc: &crate::types::BrokenMainTestExceptionContext) -> String {
+/// Which output schema the reader of a broken-main test-fix exception block submits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokenMainPromptRole {
+    /// Leaf reviewer submitting `ReviewerReport` (which uses
+    /// `deny_unknown_fields` and has no `broken_main_test_fix_approved` field).
+    Leaf,
+    /// Consolidating supervisor or sole remediation reviewer submitting
+    /// `SupervisorVerdict`.
+    Verdict,
+}
+
+/// Render the mandatory broken-main test-fix exception checklist with
+/// role-specific output instructions so leaf reviewers are never told to add a
+/// field rejected by `ReviewerReport`.
+pub fn render_broken_main_test_exception_block_for_role(
+    exc: &crate::types::BrokenMainTestExceptionContext,
+    role: BrokenMainPromptRole,
+) -> String {
     let tests = exc
         .tests
         .iter()
@@ -1011,6 +1026,22 @@ pub fn render_broken_main_test_exception_block(exc: &crate::types::BrokenMainTes
         .map(|e| format!("- {e}"))
         .collect::<Vec<_>>()
         .join("\n");
+    let output_instruction = match role {
+        BrokenMainPromptRole::Leaf => {
+            "In your `ReviewerReport` JSON, do **not** add `broken_main_test_fix_approved` (the \
+             leaf report schema rejects unknown fields). Instead, state the pass/fail result for \
+             each criterion (1–4) and every out-of-scope file in `summary`. If **any** criterion \
+             fails or cannot be established, raise a `high` finding in `findings` naming the exact \
+             file and failing criterion."
+        }
+        BrokenMainPromptRole::Verdict => {
+            "In your `SupervisorVerdict` JSON, set `\"broken_main_test_fix_approved\": true` \
+             **only** if every criterion above is positively confirmed and there are zero blocking \
+             findings. If **any** criterion fails or cannot be established, set \
+             `\"broken_main_test_fix_approved\": false` and report a `high` finding naming the \
+             exact file and failing criterion."
+        }
+    };
     format!(
         "## Broken-main test-fix exception check — REQUIRED\n\
          \n\
@@ -1033,11 +1064,7 @@ pub fn render_broken_main_test_exception_block(exc: &crate::types::BrokenMainTes
          3. Test support code may change when strictly needed for that test fix.\n\
          4. **No** change to product behaviour in the out-of-scope files.\n\
          \n\
-         In your `SupervisorVerdict` JSON, set `\"broken_main_test_fix_approved\": true` **only** \
-         if every criterion above is positively confirmed and there are zero blocking findings. \
-         If **any** criterion fails or cannot be established, set \
-         `\"broken_main_test_fix_approved\": false` and report a `high` finding naming the exact \
-         file and failing criterion.\n\n"
+         {output_instruction}\n\n"
     )
 }
 
@@ -1534,11 +1561,19 @@ mod remediation_scope_tests {
         assert!(block.contains("//tools/boss/engine/driver-quota:driver-quota_test"));
         assert!(block.contains("tools/boss/engine/driver-quota/src/lib.rs"));
         assert!(block.contains("failed on main build `eeee555`"));
-        assert!(block.contains("broken_main_test_fix_approved"));
         assert!(block.contains("product behaviour"));
+        // Leaf prompt must match ReviewerReport (deny_unknown_fields): tell the
+        // leaf NOT to add broken_main_test_fix_approved and to report in summary.
+        assert!(block.contains("ReviewerReport"));
+        assert!(block.contains("do **not** add `broken_main_test_fix_approved`"));
+        assert!(block.contains("summary"));
+        assert!(!block.contains("SupervisorVerdict"));
 
+        // Supervisor prompt submits SupervisorVerdict and must ask for the flag.
         let sup_block = render_supervisor_remediation_scope_block(&rem);
         assert!(sup_block.contains("Broken-main test-fix exception check"));
+        assert!(sup_block.contains("SupervisorVerdict"));
         assert!(sup_block.contains("broken_main_test_fix_approved"));
+        assert!(!sup_block.contains("do **not** add `broken_main_test_fix_approved`"));
     }
 }

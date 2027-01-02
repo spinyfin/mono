@@ -126,32 +126,33 @@ fn provider_name(provider: boss_github::CiProvider) -> String {
 }
 
 /// Extract unique Bazel test target labels whose status in `log` is a test
-/// failure (`FAIL`, `TIMEOUT`, or `FLAKY`), excluding `BUILD_ERROR`.
+/// failure (`FAIL` or `TIMEOUT`), excluding `FLAKY` (passed on retry) and
+/// `BUILD_ERROR`.
 pub fn extract_failing_test_targets(log: &str) -> Vec<String> {
     let cleaned = super::transient::clean_buildkite_log(log);
     let mut labels = Vec::new();
     for (status, label) in cleaned.lines().filter_map(target_from_line) {
-        if matches!(status.as_str(), "FAIL" | "TIMEOUT" | "FLAKY") && !labels.contains(&label) {
+        if matches!(status.as_str(), "FAIL" | "TIMEOUT") && !labels.contains(&label) {
             labels.push(label);
         }
     }
     labels
 }
 
-/// Extract unique failing test target labels (`FAIL`, `TIMEOUT`, or `FLAKY`,
-/// excluding `BUILD_ERROR`) from a parsed [`JobDetail`].
+/// Extract unique failing test target labels (`FAIL` or `TIMEOUT`, excluding
+/// `FLAKY` and `BUILD_ERROR`) from a parsed [`JobDetail`].
 pub fn failing_test_targets_from_job(job: &JobDetail) -> Vec<String> {
     let mut labels = Vec::new();
     for target in &job.targets {
-        if matches!(target.status.as_str(), "FAIL" | "TIMEOUT" | "FLAKY") && !labels.contains(&target.label) {
+        if matches!(target.status.as_str(), "FAIL" | "TIMEOUT") && !labels.contains(&target.label) {
             labels.push(target.label.clone());
         }
     }
     labels
 }
 
-/// Extract unique failing test target labels (`FAIL`, `TIMEOUT`, or `FLAKY`,
-/// excluding `BUILD_ERROR`) from a stored [`FailureDetail`] JSON payload.
+/// Extract unique failing test target labels (`FAIL` or `TIMEOUT`, excluding
+/// `FLAKY` and `BUILD_ERROR`) from a stored [`FailureDetail`] JSON payload.
 pub fn failing_test_targets_from_detail(raw: &str) -> Vec<(String, String)> {
     let Some(detail) = FailureDetail::from_json(raw) else {
         return Vec::new();
@@ -624,6 +625,38 @@ ERROR: //foo:lib: building failed
         let job = parse_job(&check("ci"), log);
         let statuses: Vec<_> = job.targets.iter().map(|t| t.status.as_str()).collect();
         assert_eq!(statuses, ["TIMEOUT", "FLAKY", "BUILD_ERROR"]);
+    }
+
+    #[test]
+    fn failing_test_targets_exclude_flaky_and_build_error() {
+        let log = "\
+FAIL: //foo:real_fail (Exit 1)
+TIMEOUT: //foo:slow_test (Timeout)
+FLAKY: //foo:flicker
+ERROR: //foo:lib: building failed
+";
+        assert_eq!(
+            extract_failing_test_targets(log),
+            vec!["//foo:real_fail", "//foo:slow_test"]
+        );
+        let job = parse_job(&check("ci"), log);
+        assert_eq!(
+            failing_test_targets_from_job(&job),
+            vec!["//foo:real_fail", "//foo:slow_test"]
+        );
+        let detail = FailureDetail::builder().ok(true).jobs(vec![job]).build();
+        let pairs = failing_test_targets_from_detail(&detail.to_json());
+        assert_eq!(
+            pairs.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+            vec!["//foo:real_fail", "//foo:slow_test"]
+        );
+        // A FLAKY-only log yields no failing test targets.
+        let flaky_only = "FLAKY: //foo:flicker\n";
+        assert!(extract_failing_test_targets(flaky_only).is_empty());
+        let flaky_job = parse_job(&check("ci"), flaky_only);
+        assert!(failing_test_targets_from_job(&flaky_job).is_empty());
+        let flaky_detail = FailureDetail::builder().ok(true).jobs(vec![flaky_job]).build();
+        assert!(failing_test_targets_from_detail(&flaky_detail.to_json()).is_empty());
     }
 
     #[test]

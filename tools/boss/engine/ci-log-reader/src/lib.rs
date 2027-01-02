@@ -1160,6 +1160,7 @@ pub struct BuildkiteBuild {
     pub branch: String,
     pub state: String,
     pub web_url: String,
+    pub created_at: Option<String>,
     pub jobs: Vec<BuildkiteJob>,
 }
 
@@ -1218,6 +1219,7 @@ fn jobs_from_validated(parsed: ValidatedBuildkiteBuild) -> BuildkiteBuild {
         branch: parsed.branch,
         state: parsed.state,
         web_url: parsed.web_url,
+        created_at: parsed.created_at,
         jobs: parsed.jobs,
     }
 }

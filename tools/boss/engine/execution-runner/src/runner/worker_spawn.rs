@@ -1569,21 +1569,21 @@ pub async fn compose_worker_spawn(
             let remediation_diff_review_enabled = feature_flags
                 .as_deref()
                 .is_none_or(|flags| flags.is_enabled(crate::feature_flags::MERGE_INTENT_REMEDIATION_DIFF_REVIEW_FLAG));
-            let target_sha_for_scope = member_and_batch
+            let target_sha_for_scope: Option<String> = member_and_batch
                 .as_ref()
                 .filter(|(_, batch)| !batch.explicit && batch.phase == boss_protocol::ReviewBatchPhase::PreMerge)
-                .map(|(_, batch)| batch.target_sha.as_str())
+                .map(|(_, batch)| batch.target_sha.clone())
                 .or_else(|| {
                     member_and_batch
                         .is_none()
-                        .then(|| pr_review_context.as_ref().map(|ctx| ctx.head_sha.as_str()))
+                        .then(|| pr_review_context.as_ref().map(|ctx| ctx.head_sha.clone()))
                         .flatten()
                 });
             let producing_id_for_scope = member_and_batch
                 .as_ref()
                 .and_then(|(_, batch)| batch.producing_work_item_id.as_deref());
             let remediation_review_scope = if remediation_diff_review_enabled {
-                target_sha_for_scope.and_then(|target_sha| {
+                target_sha_for_scope.as_deref().and_then(|target_sha| {
                     work_db
                         .active_merge_remediation_review_scope(
                             &cycle_root_id,
@@ -1641,8 +1641,14 @@ pub async fn compose_worker_spawn(
             let mut delta_history_rewritten = false;
             let mut remediation_review_ctx: Option<crate::pr_review::RemediationReviewContext> = None;
 
+            let broken_main_exception_record = target_sha_for_scope.as_deref().and_then(|target_sha| {
+                work_db
+                    .active_broken_main_test_exception_for_item(&cycle_root_id, target_sha)
+                    .ok()
+                    .flatten()
+            });
             if pr_review_context.is_none()
-                && remediation_review_scope.is_some()
+                && (remediation_review_scope.is_some() || broken_main_exception_record.is_some())
                 && let Some((_, batch)) = member_and_batch.as_ref()
                 && let Ok(pr_number) = u64::try_from(batch.pr_number)
             {
@@ -1657,24 +1663,28 @@ pub async fn compose_worker_spawn(
                 );
             }
 
-            let broken_main_exception_ctx = remediation_review_scope.as_ref().and_then(|rem_scope| {
-                work_db
-                    .active_broken_main_test_exception_for_item(&cycle_root_id, &rem_scope.target_sha)
-                    .ok()
-                    .flatten()
-                    .map(|exc| {
-                        crate::pr_review::BrokenMainTestExceptionContext::builder()
-                            .tests(exc.tests)
-                            .out_of_scope_files(exc.out_of_scope_files)
-                            .evidence(
-                                exc.evidence
-                                    .into_iter()
-                                    .map(|e| e.display_citation())
-                                    .collect::<Vec<_>>(),
-                            )
-                            .build()
-                    })
+            let broken_main_exception_ctx = broken_main_exception_record.as_ref().map(|exc| {
+                crate::pr_review::BrokenMainTestExceptionContext::builder()
+                    .tests(exc.tests.clone())
+                    .out_of_scope_files(exc.out_of_scope_files.clone())
+                    .evidence(exc.evidence.iter().map(|e| e.display_citation()).collect::<Vec<_>>())
+                    .build()
             });
+            if remediation_review_scope.is_none()
+                && let Some(ref exc_record) = broken_main_exception_record
+                && let Some(ref exc_ctx) = broken_main_exception_ctx
+            {
+                let rem_ctx = crate::pr_review::RemediationReviewContext::builder()
+                    .approved_head_sha(exc_record.approved_head_sha.clone())
+                    .target_sha(exc_record.head_sha.clone())
+                    .diff_computed(false)
+                    .broken_main_test_exception(exc_ctx.clone())
+                    .build();
+                if let Some(ref mut ctx) = pr_review_context {
+                    ctx.remediation_review = Some(rem_ctx.clone());
+                }
+                remediation_review_ctx = Some(rem_ctx);
+            }
             if let Some(ref rem_scope) = remediation_review_scope {
                 let fetched_rem_diff = match delta_diff_source.as_deref() {
                     Some(src) => {

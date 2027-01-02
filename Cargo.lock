@@ -1804,6 +1804,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bon",
+ "boss-ci-log-reader",
  "boss-claude-client",
  "boss-command-runner",
  "boss-conflict-diagnosis",
@@ -1812,8 +1813,10 @@ dependencies = [
  "boss-engine-test-git",
  "boss-engine-unified-patch",
  "boss-engine-utility-model",
+ "boss-feature-flags",
  "boss-github",
  "boss-protocol",
+ "chrono",
  "serde",
  "serde_json",
  "sha2",

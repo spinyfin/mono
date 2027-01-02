@@ -698,6 +698,9 @@ impl ConflictHandling for CoreSweepHost {
             .feature_flags
             .as_deref()
             .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_INTENT_REMEDIATION_DIFF_REVIEW_FLAG));
+        let broken_main_test_exception = self.feature_flags.as_deref().is_none_or(|flags| {
+            flags.is_enabled(&boss_engine_merge_intent_review::flags::MERGE_INTENT_BROKEN_MAIN_TEST_EXCEPTION)
+        });
         crate::merge_intent::settle_after_clean_probe_with_remediation_review(
             work_db,
             publisher,
@@ -713,6 +716,7 @@ impl ConflictHandling for CoreSweepHost {
                         .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_BOUNCE_AUTO_REVIEW_FLAG)),
                 },
                 remediation_diff_review,
+                broken_main_test_exception,
             },
         )
         .await;

@@ -1143,3 +1143,131 @@ async fn conflict_fix_under_standing_merge_request_scopes_review_prompts_to_reme
             .contains("+reconciled_conflict_resolution_only();")
     );
 }
+
+#[tokio::test]
+async fn broken_main_exception_block_renders_when_remediation_diff_review_is_off() {
+    use boss_work_db_test_support::WorkDbTestCreators;
+    let dir = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let db = WorkDb::open(dir.path().join("work.db")).unwrap();
+    let product = db
+        .create_product(
+            boss_protocol::CreateProductInput::builder()
+                .name("mono")
+                .repo_remote_url("https://github.com/acme/mono")
+                .build(),
+        )
+        .unwrap();
+    let pr_url = "https://github.com/acme/mono/pull/5999";
+    let approved_head = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111";
+    let repaired_head = "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222";
+    let chore = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Broken main exception test")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    db.update_work_item(
+        &chore.id,
+        WorkItemPatch {
+            status: Some(TaskStatus::InReview.as_str().to_owned()),
+            pr_url: Some(pr_url.to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let intent = db.record_merge_intent(&chore.id, pr_url, Some(approved_head)).unwrap();
+    db.record_broken_main_test_exception_awaiting_review(
+        &boss_work_db::RecordBrokenMainException::builder()
+            .intent_id(&intent.id)
+            .approved_head_sha(approved_head)
+            .head_sha(repaired_head)
+            .out_of_scope_files(vec!["tools/boss/engine/other/src/lib.rs".to_owned()])
+            .tests(vec!["//tools/boss/engine/other:other_test".to_owned()])
+            .evidence(vec![
+                boss_work_db::BrokenMainEvidence::builder()
+                    .target("//tools/boss/engine/other:other_test")
+                    .source(boss_work_db::BrokenMainEvidenceSource::MainBuild)
+                    .summary("failed on main build `eeee555`")
+                    .build(),
+            ])
+            .build(),
+    )
+    .unwrap();
+
+    let pair_input = ReviewBatchCreateInput::builder()
+        .cycle_root_id(chore.id.clone())
+        .base_sha("base-1")
+        .classification(
+            ReviewClassification::builder()
+                .changed_files(vec!["tools/boss/engine/other/src/lib.rs".to_owned()])
+                .complexity_flags(vec![])
+                .has_production_code(true)
+                .metadata_missing(vec![])
+                .production_languages(vec![ReviewLanguageBucket::Rust])
+                .profile(ReviewProfile::Standard)
+                .subsystem_buckets(vec!["tools/boss/engine".to_owned()])
+                .build(),
+        )
+        .phase(ReviewBatchPhase::PreMerge)
+        .pr_number(5999)
+        .pr_url(pr_url.to_owned())
+        .target_sha(repaired_head.to_owned())
+        .single_reviewer_light(false)
+        .build();
+    let dispatch = db.request_delta_review_batch_for_pool(pair_input, 2).unwrap();
+    let execs = match dispatch {
+        ReviewBatchDispatch::Created { executions, .. } => executions,
+        other => panic!("expected created batch, got {other:?}"),
+    };
+    let root_work_item = db.get_work_item(&chore.id).unwrap();
+    let flags_dir = TempDir::new().unwrap();
+    let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+        crate::feature_flags::FeatureFlagsStore::default_path(flags_dir.path()),
+    ));
+    flags
+        .set(crate::feature_flags::MERGE_INTENT_REMEDIATION_DIFF_REVIEW_FLAG, false)
+        .unwrap();
+    let composed = compose_worker_spawn(
+        &db,
+        "review-1",
+        &execs[0],
+        &root_work_item,
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .max_embed_diff_lines(500)
+            .feature_flags(flags)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        composed
+            .prompt_text
+            .contains("## Broken-main test-fix exception check — REQUIRED"),
+        "exception block must render even when merge_intent_remediation_diff_review is off:\n{}",
+        composed.prompt_text
+    );
+    assert!(
+        composed.prompt_text.contains("//tools/boss/engine/other:other_test"),
+        "{}",
+        composed.prompt_text
+    );
+    assert!(
+        composed.prompt_text.contains("tools/boss/engine/other/src/lib.rs"),
+        "{}",
+        composed.prompt_text
+    );
+    assert!(
+        composed
+            .prompt_text
+            .contains("do **not** add `broken_main_test_fix_approved`"),
+        "leaf prompt must use ReviewerReport output instruction:\n{}",
+        composed.prompt_text
+    );
+}

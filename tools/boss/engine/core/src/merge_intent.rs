@@ -48,12 +48,15 @@ pub struct SettleOptions {
 }
 
 /// Runtime options pairing [`SettleOptions`] with the
-/// `merge_intent_remediation_diff_review` kill-switch state.
+/// `merge_intent_remediation_diff_review` and
+/// `merge_intent_broken_main_test_exception` kill-switch states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemediationSettleOptions {
     pub settle: SettleOptions,
     /// Whether `merge_intent_remediation_diff_review` is enabled.
     pub remediation_diff_review: bool,
+    /// Whether `merge_intent_broken_main_test_exception` is enabled.
+    pub broken_main_test_exception: bool,
 }
 
 /// Dispatches a pre-merge AI review batch with the normal reviewer pair on a
@@ -536,6 +539,7 @@ pub async fn settle_after_clean_probe_with_options(
         RemediationSettleOptions {
             settle: options,
             remediation_diff_review: true,
+            broken_main_test_exception: true,
         },
     )
     .await;
@@ -728,6 +732,7 @@ async fn settle_with_delta_options(
         RemediationSettleOptions {
             settle: options,
             remediation_diff_review: true,
+            broken_main_test_exception: true,
         },
         false,
     )
@@ -750,6 +755,7 @@ async fn settle_with_remediation_options(
 ) -> anyhow::Result<Option<Settled>> {
     let options = full_options.settle;
     let remediation_diff_review = full_options.remediation_diff_review;
+    let broken_main_test_exception = full_options.broken_main_test_exception;
     let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
         return Ok(None);
     };
@@ -1079,6 +1085,17 @@ async fn settle_with_remediation_options(
     }
     if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {
         if let Some(head) = current_head.as_deref() {
+            // If the broken-main test-fix exception kill switch was turned off
+            // while an exception was awaiting review, restore the original
+            // outside-scope ending immediately.
+            if !broken_main_test_exception && db.awaiting_broken_main_test_exception(&intent.id, head)?.is_some() {
+                let _ = db.reject_broken_main_test_exception_and_end(
+                    &intent.id,
+                    head,
+                    "The automatic fix made changes outside the approved PR's scope beyond conflict reconciliation. Review these changes before requesting the merge again.",
+                )?;
+                return Ok(Some(Settled::ReviewProgress));
+            }
             let already_assessed =
                 intent.decided_head_sha.as_deref() == Some(head) && db.merge_intent_repaired_head(&intent, head)?;
             let findings_head = db.merge_intent_review_fix_head_accounted(&intent, head)?;
@@ -1096,7 +1113,26 @@ async fn settle_with_remediation_options(
                         observe_wait(db, &candidate.work_item_id, "waiting_for_review");
                         return Ok(None);
                     }
-                    MergeIntentDeltaReviewStatus::CompletedClean { .. } => {
+                    MergeIntentDeltaReviewStatus::CompletedClean { batch_id } => {
+                        if let Some(exc) = db.awaiting_broken_main_test_exception(&intent.id, head)?
+                            && db.review_batch_predates_exception(&batch_id, exc.created_at)?
+                        {
+                            // Pre-exception batch could not have been prompted
+                            // with the exception checklist; keep waiting for a
+                            // new generation.
+                            if let Some(dispatcher) = delta_review {
+                                return Ok(
+                                    match continuation::dispatch_delta_review_for_head(db, &intent, head, dispatcher)
+                                        .await?
+                                    {
+                                        continuation::Assessment::Unchanged => None,
+                                        _ => Some(Settled::ReviewProgress),
+                                    },
+                                );
+                            }
+                            observe_wait(db, &candidate.work_item_id, "waiting_for_review");
+                            return Ok(None);
+                        }
                         if db.approve_merge_intent_after_delta_review(&intent.id, head)? {
                             let Some(refreshed) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
                             else {
@@ -1279,6 +1315,7 @@ async fn settle_with_remediation_options(
                             RemediationSettleOptions {
                                 settle: options,
                                 remediation_diff_review,
+                                broken_main_test_exception,
                             },
                         )
                         .await?

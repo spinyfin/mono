@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use boss_engine_merge_intent_review::broken_main::{CandidateMainWait, MainTargetFailure, MainTestEvidenceProbe};
 use boss_engine_merge_intent_review::{Decision, RepairReview, RepairReviewContext};
 use boss_protocol::{
     BLOCKED_REASON_WAITING_MAIN_CI, CREATED_VIA_CI_FIX_PREFIX, CreateChoreInput, CreateExecutionInput,
@@ -12,12 +13,12 @@ use boss_protocol::{
     ProposalKind, ReviewBatchMemberRole, ReviewBatchPhase, TaskStatus, WorkItemPatch,
 };
 use boss_work_db::{
-    BrokenMainEvidence, BrokenMainEvidenceSource, CandidateMainRedWait, CiRemediationInsertInput, FakePrStateChecker,
-    PrOpenState, PrPollStateInput, REVIEW_GATE_OUTCOME_COMPLETED_CLEAN, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
-    SubmitWorkerProposalInput, WorkDb, WorkDbTestCreators,
+    CiRemediationInsertInput, FakePrStateChecker, PrOpenState, PrPollStateInput, REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+    REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS, ReviewVerdictObservation, SubmitWorkerProposalInput, WorkDb,
+    WorkDbTestCreators,
 };
 
-use super::broken_main::{MainTestEvidenceProbe, try_start_broken_main_exception};
+use super::broken_main::try_start_broken_main_exception_with_probe;
 use super::*;
 use crate::merge_flow_test_stubs::StubDeltaReviewDispatcher;
 
@@ -33,28 +34,33 @@ const TEST_FILE: &str = "tools/boss/engine/driver-quota/src/lib.rs";
 const UNRELATED_FILE: &str = "tools/boss/engine/unrelated/src/lib.rs";
 
 struct StubMainProbe {
-    evidence: Vec<BrokenMainEvidence>,
+    evidence: Vec<MainTargetFailure>,
+    lineage: Option<bool>,
 }
 
 impl StubMainProbe {
     fn empty() -> Self {
-        Self { evidence: Vec::new() }
+        Self {
+            evidence: Vec::new(),
+            lineage: Some(false),
+        }
     }
 
     fn with_test(target: &str, url: &str) -> Self {
         Self {
             evidence: vec![
-                BrokenMainEvidence::builder()
+                MainTargetFailure::builder()
                     .target(target)
-                    .source(BrokenMainEvidenceSource::MainBuild)
                     .check_name("bazel-build-test")
                     .url(url)
                     .commit_sha(MAIN_SHA)
                     .summary(format!(
                         "`{target}` failed in main build `eeee555` for check `bazel-build-test` ({url})"
                     ))
+                    .failed_at_epoch(boss_engine_utils::epoch_time::now_epoch_secs() - 60)
                     .build(),
             ],
+            lineage: Some(false),
         }
     }
 }
@@ -63,14 +69,18 @@ impl StubMainProbe {
 impl MainTestEvidenceProbe for StubMainProbe {
     async fn failing_targets_for_main_wait(
         &self,
-        _wait: &CandidateMainRedWait,
+        _wait: &CandidateMainWait,
         candidate_targets: &[String],
-    ) -> Vec<BrokenMainEvidence> {
+    ) -> Vec<MainTargetFailure> {
         self.evidence
             .iter()
             .filter(|e| candidate_targets.contains(&e.target))
             .cloned()
             .collect()
+    }
+
+    async fn commits_share_pr_lineage(&self, _repo_slug: &str, _self_head: &str, _other_head: &str) -> Option<bool> {
+        self.lineage
     }
 }
 
@@ -526,7 +536,7 @@ async fn broken_main_test_fix_continues_and_merges_on_same_request() {
     f.seed_other_pr_failure(Some(BROKEN_TEST), "bazel-build-test");
     let mut note = Scene::outside_scope_note(APPROVED, FIXED, &[TEST_FILE]);
 
-    let started = try_start_broken_main_exception(
+    let started = try_start_broken_main_exception_with_probe(
         &f.db,
         &f.intent,
         FIXED,
@@ -611,7 +621,7 @@ async fn main_build_probe_evidence_qualifies_without_other_pr() {
     f.seed_main_red_wait("bazel-build-test");
     let mut note = Scene::outside_scope_note(APPROVED, FIXED, &[TEST_FILE]);
 
-    let started = try_start_broken_main_exception(
+    let started = try_start_broken_main_exception_with_probe(
         &f.db,
         &f.intent,
         FIXED,
@@ -636,7 +646,7 @@ async fn no_evidence_from_main_ends_request_with_condition_1() {
     );
     let mut note = Scene::outside_scope_note(APPROVED, FIXED, &[TEST_FILE]);
 
-    let started = try_start_broken_main_exception(
+    let started = try_start_broken_main_exception_with_probe(
         &f.db,
         &f.intent,
         FIXED,
@@ -668,7 +678,7 @@ async fn check_level_only_main_evidence_ends_request() {
     f.seed_main_red_wait("bazel-build-test");
     let mut note = Scene::outside_scope_note(APPROVED, FIXED, &[TEST_FILE]);
 
-    let started = try_start_broken_main_exception(
+    let started = try_start_broken_main_exception_with_probe(
         &f.db,
         &f.intent,
         FIXED,
@@ -696,7 +706,7 @@ async fn qualifying_fix_plus_unrelated_file_ends_request_on_delta_review() {
     let mut note = Scene::outside_scope_note(APPROVED, FIXED, &[TEST_FILE, UNRELATED_FILE]);
 
     assert!(
-        try_start_broken_main_exception(
+        try_start_broken_main_exception_with_probe(
             &f.db,
             &f.intent,
             FIXED,
@@ -754,7 +764,7 @@ async fn skipped_or_loosened_test_ends_request() {
     let mut note = Scene::outside_scope_note(APPROVED, FIXED, &[TEST_FILE]);
 
     assert!(
-        try_start_broken_main_exception(
+        try_start_broken_main_exception_with_probe(
             &f.db,
             &f.intent,
             FIXED,
@@ -786,7 +796,7 @@ async fn skipped_or_loosened_test_ends_request() {
 }
 
 #[tokio::test]
-async fn product_behaviour_change_or_missing_confirmation_ends_request() {
+async fn missing_confirmation_ends_request() {
     let f = Scene::new(APPROVED, FIXED);
     f.seed_ci_remediation(
         (&f.candidate.work_item_id, PR, 5738),
@@ -798,7 +808,7 @@ async fn product_behaviour_change_or_missing_confirmation_ends_request() {
     let mut note = Scene::outside_scope_note(APPROVED, FIXED, &[TEST_FILE]);
 
     assert!(
-        try_start_broken_main_exception(
+        try_start_broken_main_exception_with_probe(
             &f.db,
             &f.intent,
             FIXED,
@@ -842,7 +852,7 @@ async fn second_repair_after_exception_is_judged_afresh() {
     let mut first_note = Scene::outside_scope_note(APPROVED, FIXED, &[TEST_FILE]);
 
     assert!(
-        try_start_broken_main_exception(
+        try_start_broken_main_exception_with_probe(
             &f.db,
             &f.intent,
             FIXED,
@@ -871,7 +881,7 @@ async fn second_repair_after_exception_is_judged_afresh() {
 
     // Second repair pushes SECOND_FIXED with an unrelated out-of-scope file and NO new CI failure evidence.
     let mut second_note = Scene::outside_scope_note(FIXED, SECOND_FIXED, &[UNRELATED_FILE]);
-    let second_started = try_start_broken_main_exception(
+    let second_started = try_start_broken_main_exception_with_probe(
         &f.db,
         &after_first,
         SECOND_FIXED,
@@ -906,7 +916,7 @@ async fn reversed_owner_decision_and_missing_main_snapshot_never_enter_exception
             .repaired_head(FIXED)
             .detail("unchanged")
             .build();
-        let started = try_start_broken_main_exception(
+        let started = try_start_broken_main_exception_with_probe(
             &f.db,
             &f.intent,
             FIXED,
@@ -925,4 +935,650 @@ async fn reversed_owner_decision_and_missing_main_snapshot_never_enter_exception
         };
         assert_eq!(note.reason.code(), expected_code);
     }
+}
+
+#[tokio::test]
+async fn product_behaviour_change_ends_request() {
+    let product_file = "tools/boss/engine/core/src/product_behaviour.rs";
+    let f = Scene::new(APPROVED, FIXED);
+    f.seed_ci_remediation(
+        (&f.candidate.work_item_id, PR, 5738),
+        (APPROVED, Some(FIXED)),
+        Some(BROKEN_TEST),
+        "bazel-build-test",
+    );
+    f.seed_other_pr_failure(Some(BROKEN_TEST), "bazel-build-test");
+    let mut note = Scene::outside_scope_note(APPROVED, FIXED, &[TEST_FILE, product_file]);
+
+    assert!(
+        try_start_broken_main_exception_with_probe(
+            &f.db,
+            &f.intent,
+            FIXED,
+            Some(f.dispatcher.as_ref()),
+            &mut note,
+            &StubMainProbe::empty()
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    // Out-of-scope product source change is explicitly rejected via verdict path.
+    f.commit_review_verdict(
+        FIXED,
+        false,
+        Some(false),
+        "Out-of-scope file tools/boss/engine/core/src/product_behaviour.rs changes product behaviour.",
+    );
+
+    let review = StaticReview(Decision::Equivalent("ok".into()));
+    let _ = settle_with_delta_options(
+        &f.db,
+        &f.candidate,
+        f.executor.as_ref(),
+        &review,
+        Some(f.dispatcher.as_ref()),
+        SettleOptions::default(),
+    )
+    .await
+    .unwrap();
+    let card = f.card();
+    let ended = card.merge_intent.unwrap();
+    assert_eq!(ended.status, MERGE_INTENT_NEEDS_REVIEW);
+    assert_eq!(ended.reason.as_deref(), Some(MERGE_INTENT_REASON_REPAIR_OUTSIDE_SCOPE));
+    assert!(f.executor.merges().is_empty(), "must not merge");
+    assert_ne!(ended.approved_head_sha.as_deref(), Some(FIXED), "must not approve head");
+    let detail = card
+        .merge_popover_status
+        .and_then(|s| s.ended_request)
+        .expect("ended request")
+        .detail;
+    assert!(detail.contains("Condition 3"), "expected Condition 3, got {detail}");
+}
+
+#[tokio::test]
+async fn pre_exception_clean_batch_with_live_execution_is_not_adopted_or_rejected() {
+    let f = Scene::new(APPROVED, FIXED);
+    f.seed_ci_remediation(
+        (&f.candidate.work_item_id, PR, 5738),
+        (APPROVED, Some(FIXED)),
+        Some(BROKEN_TEST),
+        "bazel-build-test",
+    );
+    f.seed_other_pr_failure(Some(BROKEN_TEST), "bazel-build-test");
+
+    // Seed a clean batch on FIXED created strictly before the exception row,
+    // with a still-running member execution so ExistingBatch is returned.
+    let pre_ts = boss_engine_utils::epoch_time::now_epoch_secs() - 600;
+    let pre_batch = f
+        .dispatcher
+        .dispatch_delta_review(&f.db, &f.candidate.work_item_id, PR, FIXED)
+        .await
+        .unwrap();
+    let batch_id = match pre_batch {
+        boss_work_db::ReviewBatchDispatch::Created { batch, .. } => batch.id,
+        other => panic!("expected created batch, got {other:?}"),
+    };
+    f.commit_review_verdict(FIXED, true, None, "Ordinary repair review before exception existed.");
+    {
+        let conn = f.db.connect().unwrap();
+        conn.execute(
+            "UPDATE pr_review_batches SET created_at = ?2 WHERE id = ?1",
+            rusqlite::params![batch_id, pre_ts.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'running'
+              WHERE id IN (SELECT execution_id FROM pr_review_batch_members WHERE batch_id = ?1 AND execution_id IS NOT NULL)",
+            [&batch_id],
+        )
+        .unwrap();
+    }
+
+    let mut note = Scene::outside_scope_note(APPROVED, FIXED, &[TEST_FILE]);
+    let started = try_start_broken_main_exception_with_probe(
+        &f.db,
+        &f.intent,
+        FIXED,
+        Some(f.dispatcher.as_ref()),
+        &mut note,
+        &StubMainProbe::empty(),
+    )
+    .await
+    .unwrap();
+    assert!(started.is_some());
+
+    // The exception MUST remain awaiting_review (not rejected by the pre-exception batch).
+    let exc =
+        f.db.awaiting_broken_main_test_exception(&f.intent.id, FIXED)
+            .unwrap()
+            .expect("exception must remain awaiting_review");
+    assert_eq!(exc.status, "awaiting_review");
+    assert!(
+        !f.db
+            .approve_merge_intent_after_delta_review(&f.intent.id, FIXED)
+            .unwrap()
+    );
+    let still_waiting =
+        f.db.awaiting_broken_main_test_exception(&f.intent.id, FIXED)
+            .unwrap()
+            .expect("pre-exception batch must not reject exception");
+    assert_eq!(still_waiting.status, "awaiting_review");
+}
+
+#[tokio::test]
+async fn kill_switch_off_before_and_during_exception_restores_outside_scope_ending() {
+    // 1. Off before admission: ends immediately as repair_outside_scope with original detail.
+    let f = Scene::new(APPROVED, FIXED);
+    f.seed_ci_remediation(
+        (&f.candidate.work_item_id, PR, 5738),
+        (APPROVED, Some(FIXED)),
+        Some(BROKEN_TEST),
+        "bazel-build-test",
+    );
+    f.seed_other_pr_failure(Some(BROKEN_TEST), "bazel-build-test");
+    let note = Scene::outside_scope_note(APPROVED, FIXED, &[TEST_FILE]);
+    let original_detail = note.detail.clone();
+    let review = StaticReview(Decision::NeedsOwnerJudgement(
+        boss_engine_merge_intent_review::OwnerJudgementEscalation {
+            reason: note.detail.clone(),
+            detail: note.detail.clone(),
+            review: None,
+            ending: Some(Box::new(note)),
+        },
+    ));
+    let _ = settle_with_remediation_options(
+        &f.db,
+        &f.candidate,
+        f.executor.as_ref(),
+        &review,
+        Some(f.dispatcher.as_ref()),
+        RemediationSettleOptions {
+            settle: SettleOptions::default(),
+            remediation_diff_review: true,
+            broken_main_test_exception: false,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let ended = f.card().merge_intent.unwrap();
+    assert_eq!(ended.status, MERGE_INTENT_NEEDS_REVIEW);
+    assert_eq!(ended.reason.as_deref(), Some(MERGE_INTENT_REASON_REPAIR_OUTSIDE_SCOPE));
+    assert!(f.db.broken_main_test_exception(&f.intent.id, FIXED).unwrap().is_none());
+    let ended_detail = f
+        .card()
+        .merge_popover_status
+        .and_then(|s| s.ended_request)
+        .expect("ended request")
+        .detail;
+    assert_eq!(ended_detail, original_detail);
+
+    // 2. Turned off while an exception is already awaiting review.
+    let f2 = Scene::new(APPROVED, FIXED);
+    f2.seed_ci_remediation(
+        (&f2.candidate.work_item_id, PR, 5738),
+        (APPROVED, Some(FIXED)),
+        Some(BROKEN_TEST),
+        "bazel-build-test",
+    );
+    f2.seed_other_pr_failure(Some(BROKEN_TEST), "bazel-build-test");
+    let mut note2 = Scene::outside_scope_note(APPROVED, FIXED, &[TEST_FILE]);
+    assert!(
+        try_start_broken_main_exception_with_probe(
+            &f2.db,
+            &f2.intent,
+            FIXED,
+            Some(f2.dispatcher.as_ref()),
+            &mut note2,
+            &StubMainProbe::empty(),
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    let _ = settle_with_remediation_options(
+        &f2.db,
+        &f2.candidate,
+        f2.executor.as_ref(),
+        &StaticReview(Decision::Equivalent("ok".into())),
+        Some(f2.dispatcher.as_ref()),
+        RemediationSettleOptions {
+            settle: SettleOptions::default(),
+            remediation_diff_review: true,
+            broken_main_test_exception: false,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let ended2 = f2.card().merge_intent.unwrap();
+    assert_eq!(ended2.status, MERGE_INTENT_NEEDS_REVIEW);
+    assert_eq!(ended2.reason.as_deref(), Some(MERGE_INTENT_REASON_REPAIR_OUTSIDE_SCOPE));
+    assert_eq!(
+        f2.db
+            .broken_main_test_exception(&f2.intent.id, FIXED)
+            .unwrap()
+            .unwrap()
+            .status,
+        "rejected"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_error_and_already_reviewed_exhaustion_end_exception_naming_condition_3() {
+    struct FailingDispatcher {
+        already_reviewed: bool,
+    }
+
+    #[async_trait]
+    impl DeltaReviewDispatcher for FailingDispatcher {
+        async fn dispatch_delta_review(
+            &self,
+            _db: &WorkDb,
+            _work_item_id: &str,
+            _pr_url: &str,
+            _expected_head: &str,
+        ) -> anyhow::Result<boss_work_db::ReviewBatchDispatch> {
+            if self.already_reviewed {
+                Ok(boss_work_db::ReviewBatchDispatch::AlreadyReviewed)
+            } else {
+                anyhow::bail!("simulated dispatch outage")
+            }
+        }
+    }
+
+    for already_reviewed in [false, true] {
+        let f = Scene::new(APPROVED, FIXED);
+        f.seed_ci_remediation(
+            (&f.candidate.work_item_id, PR, 5738),
+            (APPROVED, Some(FIXED)),
+            Some(BROKEN_TEST),
+            "bazel-build-test",
+        );
+        f.seed_other_pr_failure(Some(BROKEN_TEST), "bazel-build-test");
+        let dispatcher = FailingDispatcher { already_reviewed };
+        let mut note = Scene::outside_scope_note(APPROVED, FIXED, &[TEST_FILE]);
+        assert!(
+            try_start_broken_main_exception_with_probe(
+                &f.db,
+                &f.intent,
+                FIXED,
+                Some(&dispatcher),
+                &mut note,
+                &StubMainProbe::empty(),
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+        for _ in 0..MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS {
+            {
+                let conn = f.db.connect().unwrap();
+                conn.execute(
+                    "UPDATE merge_intent_review_attempts SET last_attempt = 0 WHERE intent_id = ?1 AND head_sha = ?2",
+                    rusqlite::params![f.intent.id, FIXED],
+                )
+                .unwrap();
+            }
+            let refreshed = f.active_intent();
+            let Some(intent) = refreshed else {
+                break;
+            };
+            let _ = continuation::dispatch_delta_review_for_head(&f.db, &intent, FIXED, &dispatcher)
+                .await
+                .unwrap();
+        }
+        let card = f.card();
+        let ended = card.merge_intent.unwrap();
+        assert_eq!(
+            ended.status, MERGE_INTENT_NEEDS_REVIEW,
+            "already_reviewed={already_reviewed}"
+        );
+        assert_eq!(
+            ended.reason.as_deref(),
+            Some(MERGE_INTENT_REASON_REPAIR_OUTSIDE_SCOPE),
+            "already_reviewed={already_reviewed}"
+        );
+        let detail = card
+            .merge_popover_status
+            .and_then(|s| s.ended_request)
+            .expect("ended request")
+            .detail;
+        assert!(
+            detail.contains("Condition 3"),
+            "expected Condition 3 for already_reviewed={already_reviewed}, got {detail}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn verdict_apply_continues_and_rejects_broken_main_exception() {
+    // Continuing path via production apply_observed_review_verdict_proposal_reporting.
+    let f = Scene::new(APPROVED, FIXED);
+    f.seed_ci_remediation(
+        (&f.candidate.work_item_id, PR, 5738),
+        (APPROVED, Some(FIXED)),
+        Some(BROKEN_TEST),
+        "bazel-build-test",
+    );
+    f.seed_other_pr_failure(Some(BROKEN_TEST), "bazel-build-test");
+    let mut note = Scene::outside_scope_note(APPROVED, FIXED, &[TEST_FILE]);
+    assert!(
+        try_start_broken_main_exception_with_probe(
+            &f.db,
+            &f.intent,
+            FIXED,
+            Some(f.dispatcher.as_ref()),
+            &mut note,
+            &StubMainProbe::empty(),
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    let batch_id: String = f
+        .db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT id FROM pr_review_batches WHERE cycle_root_id = ?1 AND phase = 'pre_merge' AND target_sha = ?2 ORDER BY generation DESC LIMIT 1",
+            rusqlite::params![f.candidate.work_item_id, FIXED],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let exec =
+        f.db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&f.candidate.work_item_id)
+                .kind(ExecutionKind::PrReview)
+                .repo_remote_url(PR)
+                .build(),
+        )
+        .unwrap();
+    {
+        let conn = f.db.connect().unwrap();
+        conn.execute(
+            "UPDATE pr_review_batches SET status = 'supervising' WHERE id = ?1",
+            [&batch_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pr_review_batch_members
+                (id, batch_id, attempt, created_at, provider_effort, requested_driver, resolved_model, role, status, updated_at, execution_id)
+             VALUES ('m_sup_clean', ?1, 1, datetime('now'), 'medium', 'claude', 'claude', 'supervisor', 'running', datetime('now'), ?2)",
+            rusqlite::params![batch_id, exec.id],
+        )
+        .unwrap();
+    }
+    let payload = serde_json::json!({
+        "batch_id": batch_id,
+        "verdict": {
+            "batch_id": batch_id,
+            "pr_url": PR,
+            "target_sha": FIXED,
+            "phase": "pre_merge",
+            "summary": "Only fixes the broken-main test without weakening it.",
+            "revision_warranted": false,
+            "findings": [],
+            "rejected": [],
+            "contradictions": [],
+            "broken_main_test_fix_approved": true
+        }
+    })
+    .to_string();
+    let submitted =
+        f.db.submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &exec.id,
+            work_item_id: &f.candidate.work_item_id,
+            kind: ProposalKind::ReviewVerdict,
+            idempotency_key: "verdict-apply-clean",
+            payload_json: &payload,
+        })
+        .unwrap()
+        .unwrap()
+        .proposal;
+    assert_eq!(
+        submitted.state,
+        boss_protocol::ProposalState::Proposed,
+        "{:?}",
+        submitted.decision_reason
+    );
+    let proposal_id = submitted.id;
+    {
+        let conn = f.db.connect().unwrap();
+        conn.execute(
+            "UPDATE pr_review_batches SET status = 'applying', final_verdict_proposal_id = ?2 WHERE id = ?1",
+            rusqlite::params![batch_id, proposal_id],
+        )
+        .unwrap();
+    }
+    let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha(FIXED);
+    let inputs = f.db.review_verdict_comparison(&proposal_id).unwrap();
+    let obs = ReviewVerdictObservation {
+        head_observation_generation: f.db.pr_head_observation_generation(&inputs.cycle_root_id).unwrap(),
+        inputs,
+        freshness: Some(boss_work_db::PreMergeTargetFreshness::Current),
+        deletions: Some(Vec::new()),
+        severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove,
+        post_merge_pr_metadata_followup_completion: true,
+    };
+    let _app =
+        f.db.apply_observed_review_verdict_proposal_reporting(&proposal_id, &checker, obs)
+            .unwrap();
+    let after = f.active_intent().expect("request must stay active after approval");
+    assert_eq!(after.approved_head_sha.as_deref(), Some(FIXED));
+    {
+        let conn = f.db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'completed'
+              WHERE id IN (SELECT execution_id FROM pr_review_batch_members WHERE batch_id = ?1 AND execution_id IS NOT NULL)",
+            [&batch_id],
+        )
+        .unwrap();
+    }
+    let _ = settle_with_delta_options(
+        &f.db,
+        &f.candidate,
+        f.executor.as_ref(),
+        &StaticReview(Decision::Equivalent("ok".into())),
+        Some(f.dispatcher.as_ref()),
+        SettleOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.executor.merges(), vec![FIXED.to_owned()]);
+
+    // Completed-with-findings rejection path via the same production function.
+    let f2 = Scene::new(APPROVED, FIXED);
+    f2.seed_ci_remediation(
+        (&f2.candidate.work_item_id, PR, 5738),
+        (APPROVED, Some(FIXED)),
+        Some(BROKEN_TEST),
+        "bazel-build-test",
+    );
+    f2.seed_other_pr_failure(Some(BROKEN_TEST), "bazel-build-test");
+    let mut note2 = Scene::outside_scope_note(APPROVED, FIXED, &[TEST_FILE]);
+    assert!(
+        try_start_broken_main_exception_with_probe(
+            &f2.db,
+            &f2.intent,
+            FIXED,
+            Some(f2.dispatcher.as_ref()),
+            &mut note2,
+            &StubMainProbe::empty(),
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    let batch2_id: String = f2
+        .db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT id FROM pr_review_batches WHERE cycle_root_id = ?1 AND phase = 'pre_merge' AND target_sha = ?2 ORDER BY generation DESC LIMIT 1",
+            rusqlite::params![f2.candidate.work_item_id, FIXED],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let leaf_member2: (String, String) = f2
+        .db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT id, execution_id FROM pr_review_batch_members WHERE batch_id = ?1 AND role != 'supervisor' LIMIT 1",
+            [&batch2_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let leaf_report2 = serde_json::json!({
+        "batch_id": batch2_id,
+        "target_sha": FIXED,
+        "report": {
+            "batch_id": batch2_id,
+            "pr_url": PR,
+            "target_sha": FIXED,
+            "phase": "pre_merge",
+            "summary": "Product behaviour changed outside scope.",
+            "coverage": { "files_inspected": [TEST_FILE], "files_omitted": [], "limitations": [] },
+            "findings": [{
+                "severity": "high",
+                "category": "correctness",
+                "confidence": "high",
+                "file": TEST_FILE,
+                "title": "Product behaviour changed",
+                "problem": "Changes product behaviour outside scope.",
+                "impact": "Violates broken-main test-fix exception.",
+                "suggested_fix": "Revert the product change.",
+                "static_evidence": "test fixture",
+                "needs_runtime_verification": false
+            }]
+        }
+    })
+    .to_string();
+    let leaf_prop2 = f2
+        .db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &leaf_member2.1,
+            work_item_id: &f2.candidate.work_item_id,
+            kind: ProposalKind::ReviewReport,
+            idempotency_key: "leaf-report-findings-2",
+            payload_json: &leaf_report2,
+        })
+        .unwrap()
+        .unwrap()
+        .proposal;
+    assert_eq!(
+        leaf_prop2.state,
+        boss_protocol::ProposalState::Applied,
+        "{:?}",
+        leaf_prop2.decision_reason
+    );
+    let leaf_role2: String = f2
+        .db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT role FROM pr_review_batch_members WHERE id = ?1",
+            [&leaf_member2.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let leaf_source_prefix = leaf_role2.strip_suffix("_reviewer").unwrap_or(&leaf_role2);
+    let leaf_source2 = format!("{leaf_source_prefix}-1");
+    let exec2 = f2
+        .db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&f2.candidate.work_item_id)
+                .kind(ExecutionKind::PrReview)
+                .repo_remote_url(PR)
+                .build(),
+        )
+        .unwrap();
+    {
+        let conn = f2.db.connect().unwrap();
+        conn.execute(
+            "UPDATE pr_review_batches SET status = 'supervising' WHERE id = ?1",
+            [&batch2_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pr_review_batch_members
+                (id, batch_id, attempt, created_at, provider_effort, requested_driver, resolved_model, role, status, updated_at, execution_id)
+             VALUES ('m_sup_findings', ?1, 1, datetime('now'), 'medium', 'claude', 'claude', 'supervisor', 'running', datetime('now'), ?2)",
+            rusqlite::params![batch2_id, exec2.id],
+        )
+        .unwrap();
+    }
+    let payload2 = serde_json::json!({
+        "batch_id": batch2_id,
+        "verdict": {
+            "batch_id": batch2_id,
+            "pr_url": PR,
+            "target_sha": FIXED,
+            "phase": "pre_merge",
+            "summary": "Changes product behaviour outside scope.",
+            "revision_warranted": true,
+            "findings": [{
+                "id": "F1",
+                "severity": "high",
+                "category": "correctness",
+                "confidence": "high",
+                "file": TEST_FILE,
+                "title": "Product behaviour changed",
+                "detail": "Changes product behaviour outside scope.",
+                "sources": [leaf_source2]
+            }],
+            "rejected": [],
+            "contradictions": [],
+            "broken_main_test_fix_approved": false
+        }
+    })
+    .to_string();
+    let submitted2 = f2
+        .db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &exec2.id,
+            work_item_id: &f2.candidate.work_item_id,
+            kind: ProposalKind::ReviewVerdict,
+            idempotency_key: "verdict-apply-findings",
+            payload_json: &payload2,
+        })
+        .unwrap()
+        .unwrap()
+        .proposal;
+    assert_eq!(
+        submitted2.state,
+        boss_protocol::ProposalState::Proposed,
+        "{:?}",
+        submitted2.decision_reason
+    );
+    let proposal_id2 = submitted2.id;
+    {
+        let conn = f2.db.connect().unwrap();
+        conn.execute(
+            "UPDATE pr_review_batches SET status = 'applying', final_verdict_proposal_id = ?2 WHERE id = ?1",
+            rusqlite::params![batch2_id, proposal_id2],
+        )
+        .unwrap();
+    }
+    let inputs2 = f2.db.review_verdict_comparison(&proposal_id2).unwrap();
+    let obs2 = ReviewVerdictObservation {
+        head_observation_generation: f2.db.pr_head_observation_generation(&inputs2.cycle_root_id).unwrap(),
+        inputs: inputs2,
+        freshness: Some(boss_work_db::PreMergeTargetFreshness::Current),
+        deletions: Some(Vec::new()),
+        severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove,
+        post_merge_pr_metadata_followup_completion: true,
+    };
+    let _ = f2
+        .db
+        .apply_observed_review_verdict_proposal_reporting(&proposal_id2, &checker, obs2)
+        .unwrap();
+    let ended = f2.card().merge_intent.unwrap();
+    assert_eq!(ended.status, MERGE_INTENT_NEEDS_REVIEW);
+    assert_eq!(ended.reason.as_deref(), Some(MERGE_INTENT_REASON_REPAIR_OUTSIDE_SCOPE));
+    assert!(f2.executor.merges().is_empty());
 }
