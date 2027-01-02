@@ -518,6 +518,7 @@ impl CiTestRig {
                 branch: "feature/ci-judgement".into(),
                 state: "failed".into(),
                 web_url: web_url.clone(),
+                created_at: None,
                 jobs: vec![
                     BuildkiteJob::builder()
                         .id(job_id)

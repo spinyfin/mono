@@ -166,6 +166,7 @@ fn bk_build(jobs: Vec<BuildkiteJob>) -> BuildkiteBuild {
         branch: "boss/exec_test".into(),
         state: "failed".into(),
         web_url: "https://buildkite.com/spinyfin/mono/builds/500".into(),
+        created_at: None,
         jobs,
     }
 }

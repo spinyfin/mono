@@ -761,6 +761,7 @@ mod coordinator_judgement_routing_tests {
                 branch: "gh-readonly-queue/main/pr-4402".into(),
                 state: "failed".into(),
                 web_url: "https://buildkite.com/spinyfin/mono/builds/9".into(),
+                created_at: None,
                 jobs: vec![job("compile", 1), job("crash", 137), job("crash-2", 137)],
             }))
         }
