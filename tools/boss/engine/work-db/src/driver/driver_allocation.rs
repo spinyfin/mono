@@ -1973,6 +1973,43 @@ pub(crate) mod sol_selection {
     /// never push work off Sol.
     const FAILURE_STATUSES: &str = "'failed','abandoned'";
 
+    /// Replace Sol escalation triggers so runs ending with an owner question
+    /// (while `owner_question_neutral_run` is enabled) do not permanently add
+    /// the work item to `sol_failed_work_items`, and `run_done_outcome='blocked'`
+    /// only fires once the execution is terminal.
+    pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {
+        let awaiting = boss_protocol::TERMINAL_CAUSE_AWAITING_OWNER_ANSWER;
+        let flag_key = crate::post_start_streak::OWNER_QUESTION_NEUTRAL_RUN_METADATA_KEY;
+        let not_owner_question = |prefix: &str| {
+            format!(
+                "NOT (COALESCE({prefix}terminal_cause, '') = '{awaiting}' AND COALESCE((SELECT value FROM metadata WHERE key = '{flag_key}'), 'true') <> 'false')"
+            )
+        };
+        let exec_not_oq = not_owner_question("NEW.");
+        let run_not_oq = not_owner_question("");
+        conn.execute_batch(&format!(
+            "DROP TRIGGER IF EXISTS sol_failure_execution;
+             DROP TRIGGER IF EXISTS sol_failure_run;
+             CREATE TRIGGER sol_failure_execution
+             AFTER UPDATE OF status, model, run_undeclared_at, run_done_outcome, terminal_cause ON work_executions
+             WHEN NEW.model='{SOL_MODEL}'
+               AND {exec_not_oq}
+               AND (NEW.status IN ({FAILURE_STATUSES})
+                    OR NEW.run_undeclared_at IS NOT NULL
+                    OR (NEW.run_done_outcome='blocked'
+                        AND NEW.status IN ('completed','failed','abandoned','cancelled','orphaned')))
+             BEGIN INSERT OR IGNORE INTO sol_failed_work_items VALUES (NEW.work_item_id); END;
+             CREATE TRIGGER sol_failure_run
+             AFTER UPDATE OF status ON work_runs
+             WHEN NEW.status IN ({FAILURE_STATUSES})
+             BEGIN INSERT OR IGNORE INTO sol_failed_work_items
+                 SELECT work_item_id FROM work_executions WHERE id=NEW.execution_id
+                 AND (model='{SOL_MODEL}' OR NEW.model='{SOL_MODEL}')
+                 AND {run_not_oq}; END;"
+        ))?;
+        Ok(())
+    }
+
     #[work_db_boundary::instrument]
     impl WorkDb {
         pub fn get_codex_sol_percentage(&self) -> Result<u8> {
@@ -2010,14 +2047,19 @@ pub(crate) mod sol_selection {
             let percentage = percentage(&tx)?;
             // A failed run also counts: some recovery paths reuse an execution row.
             // A durable prior failure never clears when a later Astra retry succeeds.
+            let awaiting = boss_protocol::TERMINAL_CAUSE_AWAITING_OWNER_ANSWER;
+            let flag_key = crate::post_start_streak::OWNER_QUESTION_NEUTRAL_RUN_METADATA_KEY;
             let escalated: bool = tx.query_row(
                 &format!(
                     "SELECT EXISTS (SELECT 1 FROM sol_failed_work_items WHERE work_item_id=?1) OR EXISTS (
                 SELECT 1 FROM work_executions e
                 WHERE e.work_item_id=?1 AND e.model=?2
+                  AND NOT (COALESCE(e.terminal_cause, '') = '{awaiting}'
+                       AND COALESCE((SELECT value FROM metadata WHERE key = '{flag_key}'), 'true') <> 'false')
                   AND (e.status IN ({FAILURE_STATUSES})
                        OR e.run_undeclared_at IS NOT NULL
-                       OR e.run_done_outcome='blocked'
+                       OR (e.run_done_outcome='blocked'
+                           AND e.status IN ('completed','failed','abandoned','cancelled','orphaned'))
                        OR EXISTS (SELECT 1 FROM work_runs r WHERE r.execution_id=e.id
                            AND r.status IN ({FAILURE_STATUSES})))
             )"

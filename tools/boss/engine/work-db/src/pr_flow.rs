@@ -1,6 +1,7 @@
 mod merge_queue;
 mod operator_questions;
 mod poll;
+mod review_cycle;
 pub use merge_queue::QueuedMergeQueueMember;
 #[doc(hidden)]
 pub use operator_questions::insert_question;
@@ -1006,7 +1007,11 @@ impl WorkDb {
             );
         }
 
-        let raised_confirmation_question = if question.is_none() {
+        // Capture the caller-supplied question before merging any engine-raised
+        // finding-confirmation decision so crashed/bare-blocked runs never look
+        // like a worker-submitted owner question.
+        let worker_question = question;
+        let raised_confirmation_question = if worker_question.is_none() {
             super::finding_confirmation::raise_engine_decision_in_tx(
                 &tx,
                 execution_id,
@@ -1016,7 +1021,7 @@ impl WorkDb {
         } else {
             None
         };
-        let question = question.or(raised_confirmation_question.as_ref());
+        let question = worker_question.or(raised_confirmation_question.as_ref());
 
         let deliberately_blocked: bool = tx.query_row(
             "SELECT COALESCE(run_done_outcome = 'blocked', 0) FROM work_executions WHERE id = ?1",
@@ -1066,15 +1071,6 @@ impl WorkDb {
         } else {
             trimmed.to_owned()
         };
-        tx.execute(
-            "UPDATE work_executions
-             SET status = 'failed',
-                 finished_at = COALESCE(finished_at, ?2),
-                 last_error = COALESCE(NULLIF(TRIM(last_error), ''), ?3)
-             WHERE id = ?1",
-            params![execution_id, now, failure_error],
-        )?;
-
         // Terminal-failure takeover applies only to rows this path owns
         // (`active` / `todo`). Helper executions share the parent
         // `work_item_id`; stomping `in_review` or a domain-owned
@@ -1088,6 +1084,59 @@ impl WorkDb {
         // the row looking failed when it is waiting on a human.
         let mut pending = PendingEvents::new();
         let auto_split = question.filter(|q| q.answer_type.over_limit_split().is_some());
+        // An edge may have answered the declaration before this completion
+        // terminalized the asking run. Do not create a fallback or park again.
+        let edge_answer = tx.query_row(
+            &format!("{} WHERE execution_id = ?1 AND status = 'answered' AND answered_by = 'dependency_edge' ORDER BY answered_at DESC LIMIT 1", crate::mappers::OPERATOR_QUESTION_RECORD_SELECT),
+            [execution_id],
+            crate::mappers::map_question,
+        ).optional()?;
+        // A run that ends because its worker asked the owner a question did not
+        // crash: record a structured cause so failure streaks, restart limits,
+        // Sol escalation and progression strikes treat it as an intentional
+        // outcome, and show that it is waiting rather than failed.
+        // - Only caller-supplied worker questions qualify (not engine-raised
+        //   finding-confirmation questions on crashed or bare-blocked runs).
+        // - Auto-applied over-limit splits keep their own churn exemption, which
+        //   re-counts the run when the prerequisite is dropped unfinished. A
+        //   split question that failed to auto-apply falls through to the owner
+        //   and therefore DOES get the cause and waiting text.
+        // - Gated by the `owner_question_neutral_run` kill switch.
+        let owner_question_neutral = crate::post_start_streak::owner_question_neutral_run_enabled(&tx)?;
+        let mut awaiting_answer_text = (owner_question_neutral && edge_answer.is_none())
+            .then_some(worker_question)
+            .flatten()
+            .map(|question| format!("Waiting for an answer: {}", question.text.trim()));
+        // Write `terminal_cause` in the same UPDATE as `status = 'failed'` so
+        // triggers (including `sol_failure_execution`) immediately see the
+        // structured cause.
+        if let Some(text) = &awaiting_answer_text {
+            tx.execute(
+                "UPDATE work_executions
+                 SET status = 'failed',
+                     finished_at = COALESCE(finished_at, ?2),
+                     terminal_cause = ?3,
+                     last_error = ?4
+                 WHERE id = ?1",
+                params![
+                    execution_id,
+                    now,
+                    boss_protocol::TERMINAL_CAUSE_AWAITING_OWNER_ANSWER,
+                    text
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE work_executions
+                 SET status = 'failed',
+                     finished_at = COALESCE(finished_at, ?2),
+                     last_error = COALESCE(NULLIF(TRIM(last_error), ''), ?3)
+                 WHERE id = ?1",
+                params![execution_id, now, failure_error],
+            )?;
+        }
+        // Finish the asking run before linking a dependency: parking a live
+        // run would cancel it and could queue an unintended continuation.
         let auto_applied = if let (Some(question), Some(task)) = (
             auto_split,
             query_task(&tx, &work_item_id)?.filter(|task| task.deleted_at.is_none()),
@@ -1104,13 +1153,16 @@ impl WorkDb {
         } else {
             false
         };
-        // An edge may have answered the declaration before this completion
-        // terminalized the asking run. Do not create a fallback or park again.
-        let edge_answer = tx.query_row(
-            &format!("{} WHERE execution_id = ?1 AND status = 'answered' AND answered_by = 'dependency_edge' ORDER BY answered_at DESC LIMIT 1", crate::mappers::OPERATOR_QUESTION_RECORD_SELECT),
-            [execution_id],
-            crate::mappers::map_question,
-        ).optional()?;
+        if auto_applied {
+            // Accepted splits have their own revocable churn exemption. Updating
+            // the cause also refreshes Sol accounting and the failure streak.
+            tx.execute(
+                "UPDATE work_executions SET terminal_cause = NULL, last_error = ?2 WHERE id = ?1",
+                params![execution_id, failure_error],
+            )?;
+            awaiting_answer_text = None;
+        }
+        let failure_error = awaiting_answer_text.unwrap_or(failure_error);
         if let Some(record) = &edge_answer {
             tx.execute(
                 "UPDATE work_executions
@@ -2884,82 +2936,6 @@ impl WorkDb {
             )?
             .flatten();
         Ok(detail)
-    }
-}
-
-#[work_db_boundary::instrument]
-impl WorkDb {
-    /// Return `(review_cycle, last_reviewed_sha)` for `task_id`.
-    ///
-    /// `review_cycle` is the number of `pr_review` passes that have completed
-    /// for this task's PR. `last_reviewed_sha` is the PR HEAD SHA recorded at
-    /// the end of the most recent pass, or `None` if no pass has completed yet.
-    ///
-    /// Used by the cycle-bound check in `boss_engine::completion::WorkerCompletionHandler`
-    /// before enqueuing a new `pr_review` execution.
-    pub fn get_task_review_cycle_state(&self, task_id: &str) -> Result<(i64, Option<String>)> {
-        let conn = self.connect()?;
-        conn.query_row(
-            "SELECT review_cycle, last_reviewed_sha FROM tasks WHERE id = ?1",
-            [task_id],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
-        )
-        .with_context(|| format!("unknown task: {task_id}"))
-    }
-
-    /// Atomically increment `review_cycle` by 1 and set `last_reviewed_sha`.
-    ///
-    /// Called from `boss_engine::completion::WorkerCompletionHandler::finalize_pr_review_pass`
-    /// after a `pr_review` execution completes, regardless of whether a
-    /// revision was warranted. A missing or empty `last_reviewed_sha` records
-    /// `NULL` (the reviewer could not determine the HEAD SHA).
-    /// The cycle state is shared by a task and its revisions.
-    pub fn increment_task_review_cycle(&self, task_id: &str, last_reviewed_sha: Option<&str>) -> Result<()> {
-        let conn = self.connect()?;
-        let rows = conn.execute(
-            "UPDATE tasks
-             SET review_cycle      = review_cycle + 1,
-                 last_reviewed_sha = ?2,
-                 updated_at        = ?3
-             WHERE id = ?1
-               AND deleted_at IS NULL",
-            params![task_id, last_reviewed_sha.filter(|s| !s.is_empty()), now_string(),],
-        )?;
-        if rows == 0 {
-            bail!("unknown or deleted task: {task_id}");
-        }
-        Ok(())
-    }
-
-    /// Resolve the task id whose `review_cycle` / `last_reviewed_sha`
-    /// columns should record a completed reviewer pass triggered by
-    /// `task_id`'s completion.
-    ///
-    /// For a `revision` task, walks to the chain root (the task that owns
-    /// the PR the revision pushes commits onto) and returns *its* id
-    /// instead. Each revision is a brand-new task row, so tracking cycle
-    /// state on the revision itself would silently reset the cycle-bound
-    /// (`max_review_cycles`) and no-op-skip gates to zero on every single
-    /// revision — defeating both once revisions can trigger reviews of
-    /// their own. Bookkeeping instead accumulates on one persistent row
-    /// across the whole chain, mirroring how the chain root is already the
-    /// source of truth for `pr_url` (see [`Self::get_revision_chain_root_pr_url`]).
-    ///
-    /// Returns `task_id` unchanged for a non-revision task, or when the
-    /// chain root can't be resolved (broken parent link — fails open so a
-    /// data anomaly degrades to "count from zero" rather than an error).
-    pub fn review_cycle_root_id(&self, task_id: &str) -> String {
-        let Ok(conn) = self.connect() else {
-            return task_id.to_owned();
-        };
-        match query_task(&conn, task_id) {
-            Ok(Some(t)) if t.kind == TaskKind::Revision => get_chain_root_task(&conn, task_id)
-                .ok()
-                .flatten()
-                .map(|root| root.id)
-                .unwrap_or_else(|| task_id.to_owned()),
-            _ => task_id.to_owned(),
-        }
     }
 }
 
