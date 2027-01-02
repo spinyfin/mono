@@ -601,6 +601,23 @@ fn editorial_review_findings_returned_and_resubmission_re_reviewed() {
 #[test]
 fn editorial_review_round_cap_escalates_to_owner_and_answers_resolve_it() {
     let (_dir, db, design, execution) = fixture();
+    let payload = boss_protocol::DesignQuestionProposalPayload {
+        question_type: "yes_no".into(),
+        prompt: "Use a flag?".into(),
+        heading: "rollout".into(),
+        recommendation: "Yes.".into(),
+        choices: vec![],
+    };
+    db.submit_worker_proposal(crate::SubmitWorkerProposalInput {
+        execution_id: &execution,
+        work_item_id: &design,
+        kind: ProposalKind::DesignQuestion,
+        payload_json: &serde_json::to_string(&payload).unwrap(),
+        idempotency_key: "design-question",
+    })
+    .unwrap()
+    .unwrap();
+    assert!(!crate::gatekeeper::has_open_worker_card(&db.connect().unwrap(), &design).unwrap());
     db.set_project_plan_convergence_review(false).unwrap();
     for round in 1..=DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
         submit_with_bg(

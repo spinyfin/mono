@@ -165,7 +165,9 @@ pub(crate) fn filter_settled_design_inputs(
         let mut settled = false;
         for group_id in design_group_ids_for_input(tx, &input)? {
             for member in crate::attentions::members_in_tx(tx, &group_id)? {
-                if matches!(member.answer_state.as_str(), "open" | "withdrawn") {
+                if member.answer_state == "open"
+                    || (member.answer_state == "withdrawn" && input.source_proposal_id.is_some())
+                {
                     continue;
                 }
                 if member_key(&member) == key {
@@ -442,7 +444,10 @@ impl WorkDb {
                 )?;
             }
         }
-        tx.commit()?;
+        let mut pending = crate::event_publish::PendingEvents::new();
+        crate::design_question_cards::project_next_in_tx(&tx, &mut pending, &source_task_id, Some(execution_id))?;
+        crate::stage_task_board_change(&mut pending, &tx, &source_task_id)?;
+        crate::event_publish::commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(())
     }
 

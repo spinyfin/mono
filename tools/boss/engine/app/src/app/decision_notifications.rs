@@ -18,7 +18,7 @@ fn snapshot(db: &WorkDb) -> anyhow::Result<Vec<OperatorDecisionNotification>> {
          WHERE q.status = 'open' AND t.deleted_at IS NULL
            AND (
              (t.status = 'blocked' AND t.blocked_reason = 'awaiting_operator_answer')
-             OR COALESCE(q.question_kind, 'worker') IN ('candidate_review', 'origin_gap')
+             OR COALESCE(q.question_kind, 'worker') IN ('candidate_review', 'origin_gap', 'design')
            )
          ORDER BY q.id",
     )?;
@@ -33,6 +33,75 @@ fn snapshot(db: &WorkDb) -> anyhow::Result<Vec<OperatorDecisionNotification>> {
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+#[tokio::test]
+async fn in_review_design_card_is_in_decision_snapshot() {
+    use boss_work_db::WorkDbTestCreators;
+
+    let (state, _dir) = crate::app::tests::test_server_state();
+    let db = &state.work_db;
+    let product = db
+        .create_product(
+            boss_protocol::CreateProductInput::builder()
+                .name("Decisions")
+                .repo_remote_url("https://github.com/spinyfin/mono")
+                .build(),
+        )
+        .unwrap();
+    let project = db
+        .create_project(
+            boss_protocol::CreateProjectInput::builder()
+                .product_id(&product.id)
+                .name("Design")
+                .build(),
+        )
+        .unwrap();
+    let design = db
+        .list_tasks(&product.id, Some(&project.id), None, false)
+        .unwrap()
+        .into_iter()
+        .find(|task| task.kind == boss_protocol::TaskKind::Design)
+        .unwrap();
+    db.update_work_item(
+        &design.id,
+        boss_protocol::WorkItemPatch {
+            status: Some("in_review".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let execution = db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(&design.id)
+                .kind(boss_protocol::ExecutionKind::ProjectDesign)
+                .status(boss_protocol::ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    let payload = boss_protocol::DesignQuestionProposalPayload {
+        question_type: "yes_no".into(),
+        prompt: "Use a flag?".into(),
+        heading: "rollout".into(),
+        recommendation: "Yes.".into(),
+        choices: vec![],
+    };
+    db.submit_worker_proposal(boss_work_db::SubmitWorkerProposalInput {
+        execution_id: &execution.id,
+        work_item_id: &design.id,
+        kind: boss_protocol::ProposalKind::DesignQuestion,
+        payload_json: &serde_json::to_string(&payload).unwrap(),
+        idempotency_key: "decision",
+    })
+    .unwrap()
+    .unwrap();
+    let notifications = snapshot(db).unwrap();
+    assert!(
+        notifications
+            .iter()
+            .any(|notification| notification.work_item_id == design.id && notification.text == "Use a flag?")
+    );
 }
 
 /// The database-backed publisher belongs to app, above the queue owner.

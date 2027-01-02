@@ -757,7 +757,9 @@ impl WorkDb {
         )?;
         let group = query_attention_group(&tx, &group.id)?
             .with_context(|| format!("missing attention group after dismiss: {}", group.id))?;
-        tx.commit()?;
+        let mut pending = crate::event_publish::PendingEvents::new();
+        crate::design_question_cards::sync_group_in_tx(&tx, &mut pending, &group)?;
+        crate::event_publish::commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(group)
     }
 
@@ -774,59 +776,70 @@ impl WorkDb {
     ) -> Result<AttentionGroup> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-       let group = set_member_answer_state_in_tx(&tx, member_id, new_state, answer, actor, reason)?;
-       tx.commit()?;
-       Ok(group)
-   }
-   tx: &Connection,
-   inputs: Vec<CreateAttentionInput>,
-   let inputs = crate::design_questions::filter_settled_design_inputs(tx, inputs)?;
-   let Some(first) = inputs.first() else {
-       return Ok(None);
-   };
-   let group = if first.kind == "question"
-       && first.source_kind.as_deref() == Some("design_doc")
-       && first.group_id.as_deref().filter(|id| !id.is_empty()).is_none()
-       && let Some(project_id) = first.association_project_id.as_deref().filter(|id| !id.is_empty())
-       && let Some(source_task_id) = first.source_task_id.as_deref().filter(|id| !id.is_empty())
-       && let Some(group_id) = crate::design_questions::open_design_group_id(tx, project_id, source_task_id)?
-   {
-       let group = resolve_group(tx, &group_id).require("attention group", &group_id)?;
-       if let Some(path) = first.source_doc_path.as_deref().filter(|path| !path.is_empty()) {
-           tx.execute(
-               "UPDATE attention_groups SET source_doc_path = ?2 WHERE id = ?1",
-               params![group.id, path],
-           )?;
-       }
-       group
-   } else {
-       resolve_or_create_group(tx, first)?
-   };
-   // `resolve_or_create_group` always returns a non-terminal group (it
-   // bumps past a closed one), so members can be appended safely.
-   debug_assert!(!group_is_terminal(&group.state));
-   // Seed the dedup set + ordinal counter from the group's existing
-   // members so re-runs are no-ops and ordinals stay monotonic.
-   let existing = {
-       let mut stmt = tx.prepare(&format!("SELECT {ATTN_COLS} FROM attentions WHERE group_id = ?1"))?;
-       collect_rows(stmt.query_map([group.id.as_str()], map_attention)?)?
-   };
-   let mut seen: HashSet<String> = existing
-       .iter()
-       .map(|a| {
-           content_key(
-               &group.kind,
-               a.question_type.as_deref(),
-               a.prompt_text.as_deref(),
-               a.source_anchor.as_deref(),
-               a.proposed_name.as_deref(),
-           )
-       })
-       .collect();
-   let mut ordinal = existing.iter().map(|a| a.ordinal).max().unwrap_or(0);
-   let mut created = Vec::new();
-   for input in &inputs {
-       if input.kind != group.kind {
+        let group = set_member_answer_state_in_tx(&tx, member_id, new_state, answer, actor, reason)?;
+        let mut pending = crate::event_publish::PendingEvents::new();
+        crate::design_question_cards::sync_group_in_tx(&tx, &mut pending, &group)?;
+        crate::event_publish::commit_and_publish(tx, pending, &self.event_bus)?;
+        Ok(group)
+    }
+}
+
+/// Content-idempotent batch upsert used by the JSON-file reader and by
+/// `boss propose design-question`. Callers already hold the write transaction.
+pub(crate) fn reconcile_attentions_in_tx(
+    tx: &Connection,
+    inputs: Vec<CreateAttentionInput>,
+) -> Result<Option<(AttentionGroup, Vec<Attention>)>> {
+    let inputs = crate::design_questions::filter_settled_design_inputs(tx, inputs)?;
+    let Some(first) = inputs.first() else {
+        return Ok(None);
+    };
+
+    let group = if first.kind == "question"
+        && first.source_kind.as_deref() == Some("design_doc")
+        && first.group_id.as_deref().filter(|id| !id.is_empty()).is_none()
+        && let Some(project_id) = first.association_project_id.as_deref().filter(|id| !id.is_empty())
+        && let Some(source_task_id) = first.source_task_id.as_deref().filter(|id| !id.is_empty())
+        && let Some(group_id) = crate::design_questions::open_design_group_id(tx, project_id, source_task_id)?
+    {
+        let group = resolve_group(tx, &group_id).require("attention group", &group_id)?;
+        if let Some(path) = first.source_doc_path.as_deref().filter(|path| !path.is_empty()) {
+            tx.execute(
+                "UPDATE attention_groups SET source_doc_path = ?2 WHERE id = ?1",
+                params![group.id, path],
+            )?;
+        }
+        group
+    } else {
+        resolve_or_create_group(tx, first)?
+    };
+    // `resolve_or_create_group` always returns a non-terminal group (it
+    // bumps past a closed one), so members can be appended safely.
+    debug_assert!(!group_is_terminal(&group.state));
+
+    // Seed the dedup set + ordinal counter from the group's existing
+    // members so re-runs are no-ops and ordinals stay monotonic.
+    let existing = {
+        let mut stmt = tx.prepare(&format!("SELECT {ATTN_COLS} FROM attentions WHERE group_id = ?1"))?;
+        collect_rows(stmt.query_map([group.id.as_str()], map_attention)?)?
+    };
+    let mut seen: HashSet<String> = existing
+        .iter()
+        .map(|a| {
+            content_key(
+                &group.kind,
+                a.question_type.as_deref(),
+                a.prompt_text.as_deref(),
+                a.source_anchor.as_deref(),
+                a.proposed_name.as_deref(),
+            )
+        })
+        .collect();
+    let mut ordinal = existing.iter().map(|a| a.ordinal).max().unwrap_or(0);
+
+    let mut created = Vec::new();
+    for input in &inputs {
+        if input.kind != group.kind {
             bail!(
                 "attention kind {:?} does not match group {} kind {:?}",
                 input.kind,

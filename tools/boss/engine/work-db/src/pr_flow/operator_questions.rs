@@ -637,7 +637,7 @@ impl WorkDb {
                 &mut effect,
             )?;
         }
-        if !beside_the_item
+        if (!beside_the_item || design_question)
             && disposition != Some(boss_protocol::ChoiceDisposition::Archive)
             && !queued_behind.is_empty()
         {

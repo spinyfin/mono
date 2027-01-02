@@ -8,6 +8,40 @@ use crate::{Connection, Result};
 
 pub(crate) const MIGRATION_ID: &str = "20270102_1800_design_question_cards";
 
+pub(crate) const BINDING_MIGRATION_ID: &str = "20270102_2100_design_card_member_binding";
+
+pub(crate) fn migrate_binding(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "ALTER TABLE operator_questions ADD COLUMN attention_member_id TEXT REFERENCES attentions(id) ON DELETE SET NULL;
+         CREATE INDEX operator_questions_attention_member ON operator_questions(attention_member_id);
+         CREATE TRIGGER design_card_member_deleted BEFORE DELETE ON attentions
+         BEGIN
+           UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'attention_deleted'
+           WHERE attention_member_id = OLD.id AND status = 'open' AND question_kind = 'design';
+         END;
+         CREATE TRIGGER design_card_member_settled AFTER UPDATE OF answer_state ON attentions
+         WHEN NEW.answer_state != 'open'
+         BEGIN
+           UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'attention_settled'
+           WHERE attention_member_id = NEW.id AND status = 'open' AND question_kind = 'design';
+         END;
+         CREATE TRIGGER design_card_group_settled AFTER UPDATE OF state ON attention_groups
+         WHEN NEW.state IN ('actioned', 'dismissed')
+         BEGIN
+           UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'attention_group_settled'
+           WHERE attention_member_id IN (SELECT id FROM attentions WHERE group_id = NEW.id)
+             AND status = 'open' AND question_kind = 'design';
+         END;
+         CREATE TRIGGER design_card_task_closed AFTER UPDATE OF status, deleted_at ON tasks
+         WHEN NEW.status IN ('done', 'archived') OR NEW.deleted_at IS NOT NULL
+         BEGIN
+           UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'design_closed'
+           WHERE work_item_id = NEW.id AND status = 'open' AND question_kind = 'design';
+         END;",
+    )?;
+    Ok(())
+}
+
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         r#"DROP TRIGGER IF EXISTS operator_questions_task_override;

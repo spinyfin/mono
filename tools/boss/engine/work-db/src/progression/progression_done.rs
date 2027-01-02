@@ -142,7 +142,8 @@ fn park_item_on_question(conn: &Connection, execution: &WorkExecution) -> Result
     if crate::progression_verbs::live_or_pending_execution(conn, &execution.work_item_id)?.is_some() {
         conn.execute(
             "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'work_resumed'
-             WHERE execution_id = ?1 AND status IN ('open', 'pending_gatekeeper')",
+             WHERE execution_id = ?1 AND status IN ('open', 'pending_gatekeeper')
+               AND COALESCE(question_kind, 'worker') != 'design'",
             [&execution.id],
         )?;
         crate::gatekeeper::supersede_active_events_for_execution_in_tx(conn, &execution.id, &now_string())?;

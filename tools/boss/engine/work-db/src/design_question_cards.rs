@@ -1,7 +1,7 @@
 //! Sequential card projection for durable design question groups.
 use super::*;
+use crate::design_questions::open_design_group_id;
 use crate::event_publish::PendingEvents;
-use crate::design_questions::{open_design_group_id};
 use boss_protocol::{OperatorAnswer, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion};
 use rusqlite::{Connection, params};
 pub(crate) const QUESTION_KIND_DESIGN: &str = "design";
@@ -47,13 +47,13 @@ pub(crate) fn answer_question_in_tx(
         return Ok(false);
     }
     let Some(member_id) = member_id_for_question(tx, question_id)? else {
-        return Ok(false);
+        return Ok(true);
     };
     let value = match answer {
         OperatorAnswer::YesNo { value } => if *value { "yes" } else { "no" }.to_owned(),
         OperatorAnswer::MultipleChoice { value } => value.clone(),
         OperatorAnswer::Prompt { value } => value.clone(),
-        _ => return Ok(false),
+        _ => anyhow::bail!("invalid answer type for a design question"),
     };
     crate::attentions::set_member_answer_state_in_tx(tx, &member_id, "answered", Some(value), actor, None)?;
     let work_item_id: String = tx.query_row(
@@ -90,6 +90,14 @@ pub(crate) fn project_next_in_tx(
     let Some(task) = query_task(tx, work_item_id)? else {
         return Ok(());
     };
+    if task.deleted_at.is_some()
+        || matches!(
+            task.status,
+            boss_protocol::TaskStatus::Done | boss_protocol::TaskStatus::Archived
+        )
+    {
+        return Ok(());
+    }
     let Some(project_id) = task.project_id.as_deref().filter(|id| !id.is_empty()) else {
         return Ok(());
     };
@@ -107,8 +115,8 @@ pub(crate) fn project_next_in_tx(
     let id = next_id("oq");
     tx.execute(
         "INSERT INTO operator_questions
-         (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, question_kind)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7)",
+         (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, question_kind, attention_member_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?8)",
         params![
             id,
             work_item_id,
@@ -116,7 +124,8 @@ pub(crate) fn project_next_in_tx(
             next.source_proposal_id,
             serde_json::to_string(&question)?,
             now_string(),
-            QUESTION_KIND_DESIGN
+            QUESTION_KIND_DESIGN,
+            next.id
         ],
     )?;
     crate::stage_task_board_change(pending, tx, work_item_id)?;
@@ -159,57 +168,63 @@ fn operator_question_for_member(member: &boss_protocol::Attention) -> Result<Opt
 }
 
 fn member_id_for_question(tx: &Connection, question_id: &str) -> Result<Option<String>> {
-    let proposal_id: Option<String> = tx.query_row(
-        "SELECT proposal_id FROM operator_questions WHERE id = ?1",
-        [question_id],
-        |row| row.get(0),
-    )?;
-    if let Some(proposal_id) = proposal_id.as_deref().filter(|id| !id.is_empty()) {
-        let found: Option<String> = tx
-            .query_row(
-                "SELECT id FROM attentions
-                 WHERE source_proposal_id = ?1 AND answer_state = 'open'
-                 ORDER BY ordinal ASC, id ASC LIMIT 1",
-                [proposal_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if found.is_some() {
-            return Ok(found);
-        }
-    }
-    let (text, explanation): (String, String) = tx.query_row(
-        "SELECT COALESCE(json_extract(question_json, '$.text'), ''),
-                COALESCE(json_extract(question_json, '$.explanation'), '')
-         FROM operator_questions WHERE id = ?1",
-        [question_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let heading = heading_from_explanation(&explanation);
     Ok(tx
         .query_row(
-            "SELECT id FROM attentions
-             WHERE prompt_text = ?1 AND COALESCE(source_anchor, '') = ?2 AND answer_state = 'open'
-             ORDER BY ordinal ASC, id ASC LIMIT 1",
-            params![text, heading],
+            "SELECT a.id FROM operator_questions q JOIN attentions a ON a.id = q.attention_member_id
+         JOIN attention_groups g ON g.id = a.group_id
+         WHERE q.id = ?1 AND a.answer_state = 'open'
+           AND g.state IN ('open', 'partially_answered')",
+            [question_id],
             |row| row.get(0),
         )
         .optional()?)
 }
 
-fn heading_from_explanation(explanation: &str) -> &str {
-    let rest = explanation.strip_prefix("Context:\n").unwrap_or(explanation);
-    rest.split("\n\nRecommendation:").next().unwrap_or(rest).trim()
+pub(crate) fn sync_group_in_tx(
+    tx: &Connection,
+    pending: &mut PendingEvents,
+    group: &boss_protocol::AttentionGroup,
+) -> Result<()> {
+    if group.source_kind == "design_doc"
+        && let Some(task_id) = group.source_task_id.as_deref()
+    {
+        project_next_in_tx(tx, pending, task_id, None)?;
+        crate::stage_task_board_change(pending, tx, task_id)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn dismiss_question_in_tx(
+    tx: &Connection,
+    pending: &mut PendingEvents,
+    question_id: &str,
+    actor: &str,
+    note: Option<&str>,
+) -> Result<()> {
+    if let Some(member_id) = member_id_for_question(tx, question_id)? {
+        let group = crate::attentions::set_member_answer_state_in_tx(tx, &member_id, "dismissed", None, actor, note)?;
+        sync_group_in_tx(tx, pending, &group)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pr_state::{FakePrStateChecker, PrOpenState};
     use crate::test_support::{create_test_product, open_db};
+    use boss_protocol::{CreateAttentionInput, DesignQuestionProposalPayload, TaskKind};
     use boss_protocol::{
         CreateExecutionInput, CreateProjectInput, ExecutionKind, ExecutionStatus, OperatorQuestionView, ProposalKind,
         ProposalState, TaskStatus, WorkItemPatch, WorkerProposal,
     };
+
+    fn answer_state(conn: &Connection, id: &str) -> String {
+        conn.query_row("SELECT answer_state FROM attentions WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
 
     fn fixture(db: &WorkDb) -> (Task, String) {
         let product = create_test_product(db);
@@ -230,6 +245,7 @@ mod tests {
             &design.id,
             WorkItemPatch {
                 status: Some("in_review".into()),
+                pr_url: Some("https://github.com/spinyfin/mono/pull/6029".into()),
                 ..Default::default()
             },
         )
@@ -374,29 +390,273 @@ mod tests {
     }
 
     #[test]
-    fn several_answers_collect_into_one_resolved_group() {
+    fn card_answers_follow_pointer_change_and_recover_once() {
         let (_dir, db) = open_db();
         let (design, execution_id) = fixture(&db);
         submit(&db, &design, &execution_id, "a", yes_no("rollout", "Use a flag?"));
-        submit(
-            &db,
-            &design,
-            &execution_id,
-            "b",
-            yes_no("storage", "Keep the JSON reader?"),
-        );
+        submit(&db, &design, &execution_id, "b", yes_no("storage", "Keep the reader?"));
         let first = card(&db, &design.id).unwrap();
+        db.set_project_design_doc(boss_protocol::SetProjectDesignDocInput {
+            project_id: design.project_id.clone().unwrap(),
+            design_doc_path: Some("designs/new-location.md".into()),
+            ..Default::default()
+        })
+        .unwrap();
         db.answer_operator_question(&first.id, OperatorAnswer::YesNo { value: true })
             .unwrap();
+
+        let checker = FakePrStateChecker::always(PrOpenState::Open);
+        assert!(db.submit_resolved_question_groups(&checker).unwrap().is_empty());
+        assert!(
+            db.list_tasks(&design.product_id, design.project_id.as_deref(), None, false)
+                .unwrap()
+                .iter()
+                .all(|task| task.kind != TaskKind::Revision)
+        );
+
         let second = card(&db, &design.id).unwrap();
-        assert_ne!(first.id, second.id);
         db.answer_operator_question(&second.id, OperatorAnswer::YesNo { value: false })
             .unwrap();
-        assert!(card(&db, &design.id).is_none());
-        let ids = db.resolved_question_group_ids().unwrap();
-        assert_eq!(ids.len(), 1, "both answers belong to one group: {ids:?}");
+        assert!(db.submit_resolved_question_groups(&checker).unwrap().is_empty());
+
+        assert!(
+            db.complete_design_question_collection(
+                &design.id,
+                &execution_id,
+                "https://github.com/spinyfin/mono/pull/6029"
+            )
+            .unwrap()
+        );
+        let outcomes = db.submit_resolved_question_groups(&checker).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        let produced = outcomes.into_iter().next().unwrap().unwrap();
+        assert_eq!(produced.produced_work_item_ids.len(), 1);
+        let revision = query_task(&db.connect().unwrap(), &produced.produced_work_item_ids[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(revision.kind, TaskKind::Revision);
+        assert_eq!(revision.parent_task_id.as_deref(), Some(design.id.as_str()));
+        assert!(revision.description.contains("Use a flag?"));
+        assert!(revision.description.contains("Keep the reader?"));
         let still_review = query_task(&db.connect().unwrap(), &design.id).unwrap().unwrap();
         assert_eq!(still_review.status, TaskStatus::InReview);
+
+        assert!(db.submit_resolved_question_groups(&checker).unwrap().is_empty());
+        assert_eq!(
+            db.list_tasks(&design.product_id, design.project_id.as_deref(), None, false)
+                .unwrap()
+                .into_iter()
+                .filter(|task| task.kind == TaskKind::Revision)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn worker_question_surfaces_while_design_card_is_open() {
+        let (_dir, db) = open_db();
+        let (design, execution) = fixture(&db);
+        submit(&db, &design, &execution, "design", yes_no("rollout", "Use a flag?"));
+        db.update_work_item(
+            &design.id,
+            WorkItemPatch {
+                status: Some("active".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!crate::gatekeeper::has_open_worker_card(&db.connect().unwrap(), &design.id).unwrap());
+        let question = OperatorQuestion {
+            text: "Approve configuration?".into(),
+            answer_type: OperatorAnswerType::YesNo,
+            explanation:
+                "Context:\nConfiguration needs a decision.\nYes:\nEnable it.\nNo:\nKeep it off.\nRecommendation:\nYes."
+                    .into(),
+        };
+        let payload = boss_protocol::RunDoneProposalPayload {
+            outcome: boss_protocol::RunDoneOutcome::Blocked,
+            summary: "Configuration choice".into(),
+            question: Some(question.clone()),
+            queue_ci_evidence: None,
+            superseded_by: None,
+        };
+        db.submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &execution,
+                work_item_id: &design.id,
+                kind: ProposalKind::RunDone,
+                payload_json: &serde_json::to_string(&payload).unwrap(),
+                idempotency_key: "worker",
+            },
+            crate::ProposalApplyFlags {
+                background_coordinator: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        db.record_worker_awaiting_operator_answer(&execution, "configuration", &question)
+            .unwrap()
+            .unwrap();
+        assert_eq!(card(&db, &design.id).unwrap().text, "Approve configuration?");
+        let questions = db.list_operator_questions(&design.id).unwrap();
+        assert!(
+            questions
+                .iter()
+                .any(|q| q.question.text == "Use a flag?" && q.status == boss_protocol::OperatorQuestionStatus::Open)
+        );
+    }
+
+    #[test]
+    fn identical_legacy_questions_in_two_projects_have_distinct_cards() {
+        let (_dir, db) = open_db();
+        let (first, _) = fixture(&db);
+        let (second, _) = fixture(&db);
+        let mut member_ids = Vec::new();
+        for design in [&first, &second] {
+            let (group, members) = db
+                .reconcile_attentions(vec![
+                    CreateAttentionInput::builder()
+                        .kind("question")
+                        .association_project_id(design.project_id.as_ref().unwrap())
+                        .source_kind("design_doc")
+                        .source_task_id(&design.id)
+                        .source_doc_path("docs/designs/same.md")
+                        .question_type("yes_no")
+                        .prompt_text("Use a flag?")
+                        .source_anchor("rollout")
+                        .build(),
+                ])
+                .unwrap()
+                .unwrap();
+            member_ids.push(members[0].id.clone());
+            let mut conn = db.connect().unwrap();
+            let tx = conn.transaction().unwrap();
+            let mut pending = PendingEvents::new();
+            sync_group_in_tx(&tx, &mut pending, &group).unwrap();
+            crate::event_publish::commit_and_publish(tx, pending, &db.event_bus).unwrap();
+        }
+        let question = card(&db, &second.id).unwrap();
+        db.answer_operator_question(&question.id, OperatorAnswer::YesNo { value: true })
+            .unwrap();
+        let conn = db.connect().unwrap();
+        assert_eq!(answer_state(&conn, &member_ids[0]), "open");
+        assert_eq!(answer_state(&conn, &member_ids[1]), "answered");
+        drop(conn);
+        assert!(card(&db, &first.id).is_some());
+    }
+
+    #[test]
+    fn direct_answer_closes_stale_card_and_projects_next_without_restarting() {
+        let (_dir, db) = open_db();
+        let (design, execution) = fixture(&db);
+        let first = submit(&db, &design, &execution, "a", yes_no("a", "First?"));
+        submit(&db, &design, &execution, "b", yes_no("b", "Second?"));
+        let stale = card(&db, &design.id).unwrap();
+        db.answer_attention(&first.applied_ref.unwrap(), Some("yes".into()), false, false)
+            .unwrap();
+        assert_eq!(card(&db, &design.id).unwrap().text, "Second?");
+        assert!(
+            db.answer_operator_question(&stale.id, OperatorAnswer::YesNo { value: false })
+                .is_err()
+        );
+        assert_eq!(
+            query_task(&db.connect().unwrap(), &design.id).unwrap().unwrap().status,
+            TaskStatus::InReview
+        );
+        assert!(
+            db.list_tasks(&design.product_id, design.project_id.as_deref(), None, false)
+                .unwrap()
+                .iter()
+                .all(|t| t.kind != TaskKind::Revision)
+        );
+    }
+
+    #[test]
+    fn dismissing_design_card_advances_without_changing_task() {
+        let (_dir, db) = open_db();
+        let (design, execution) = fixture(&db);
+        let first = submit(&db, &design, &execution, "a", yes_no("a", "First?"));
+        submit(&db, &design, &execution, "b", yes_no("b", "Second?"));
+        let question = card(&db, &design.id).unwrap();
+        db.dismiss_operator_question_from(&design.id, Some(&question.id), None, "human", None)
+            .unwrap();
+        assert_eq!(card(&db, &design.id).unwrap().text, "Second?");
+        assert_eq!(
+            answer_state(&db.connect().unwrap(), &first.applied_ref.unwrap()),
+            "dismissed"
+        );
+        assert_eq!(
+            query_task(&db.connect().unwrap(), &design.id).unwrap().unwrap().status,
+            TaskStatus::InReview
+        );
+    }
+
+    #[test]
+    fn merging_archiving_or_deleting_design_closes_its_card() {
+        for closure in ["merge", "archived", "deleted"] {
+            let (_dir, db) = open_db();
+            let (design, execution) = fixture(&db);
+            submit(&db, &design, &execution, "a", yes_no("a", "First?"));
+            let question = card(&db, &design.id).unwrap();
+            let conn = db.connect().unwrap();
+            match closure {
+                "merge" => {
+                    crate::attentions::lifecycle::resolve_design_doc_question_groups_for_merge_in_tx(
+                        &conn,
+                        &design,
+                        &now_string(),
+                    )
+                    .unwrap();
+                }
+                "archived" => {
+                    conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?1", [&design.id])
+                        .unwrap();
+                }
+                _ => {
+                    conn.execute(
+                        "UPDATE tasks SET deleted_at = ?2 WHERE id = ?1",
+                        params![design.id, now_string()],
+                    )
+                    .unwrap();
+                }
+            }
+            drop(conn);
+            assert!(card(&db, &design.id).is_none(), "{closure}");
+            assert!(
+                db.answer_operator_question(&question.id, OperatorAnswer::YesNo { value: true })
+                    .is_err(),
+                "{closure}"
+            );
+        }
+    }
+
+    #[test]
+    fn absent_snapshot_preserves_card_and_removed_manifest_member_is_not_reimported() {
+        let (_dir, db) = open_db();
+        let (design, execution) = fixture(&db);
+        let input = CreateAttentionInput::builder()
+            .kind("question")
+            .association_project_id(design.project_id.as_ref().unwrap())
+            .source_kind("design_doc")
+            .source_task_id(&design.id)
+            .source_doc_path("docs/designs/design.md")
+            .question_type("yes_no")
+            .prompt_text("Use a flag?")
+            .source_anchor("rollout")
+            .build();
+        db.reconcile_attentions(vec![input.clone()]).unwrap();
+        db.withdraw_dropped_design_questions(&design.id, &execution, None)
+            .unwrap();
+        let first = card(&db, &design.id).unwrap();
+        db.withdraw_dropped_design_questions(&design.id, &execution, None)
+            .unwrap();
+        assert_eq!(card(&db, &design.id).unwrap().id, first.id);
+        db.withdraw_dropped_design_questions(&design.id, &execution, Some(&[]))
+            .unwrap();
+        assert!(card(&db, &design.id).is_none());
+        assert!(db.reconcile_attentions(vec![input]).unwrap().is_none());
+        assert!(card(&db, &design.id).is_none());
     }
 
     #[test]
@@ -421,7 +681,14 @@ mod tests {
             )
             .unwrap();
         submit(&db, &design, &later.id, "keep-later", yes_no("rollout", "Use a flag?"));
-        db.withdraw_dropped_design_questions(&design.id, &[]).unwrap();
+        let mut events = db.event_bus().subscribe_unbounded(boss_event_bus::TopicFilter::kind(
+            boss_event_bus::EventKind::WorkItemChanged,
+        ));
+        db.withdraw_dropped_design_questions(&design.id, &later.id, None)
+            .unwrap();
+        assert!(
+            matches!(events.try_recv().unwrap(), boss_event_bus::Event::WorkItemChanged { task_id, .. } if task_id == design.id)
+        );
         let members = db
             .list_attention_groups(
                 &design.product_id,
@@ -449,7 +716,8 @@ mod tests {
         crate::placement_switch::set(&db, crate::flags::DESIGN_QUESTION_CARDS.name, false).unwrap();
         let proposal = submit(&db, &design, &execution_id, "off", yes_no("rollout", "Use a flag?"));
         assert_eq!(proposal.state, ProposalState::Applied);
-        assert!(proposal.applied_ref.is_none());
+        let member_id = proposal.applied_ref.expect("attention retained with switch off");
+        assert_eq!(answer_state(&db.connect().unwrap(), &member_id), "open");
         assert!(card(&db, &design.id).is_none());
     }
 
