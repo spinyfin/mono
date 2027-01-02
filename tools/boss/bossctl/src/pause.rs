@@ -1347,7 +1347,7 @@ mod conditions_tests {
             .evidence("Feature flag `github_api_traffic` is disabled")
             .recommended_handling("Do not retry GitHub-dependent engine actions while paused.")
             .build();
-        let text = format_conditions_lines(true, std::slice::from_ref(&gh_cond), 2_060);
+        let text = format_conditions_lines(std::slice::from_ref(&gh_cond), 2_060);
         assert!(text[1].contains("[github_traffic_paused] scope=queue:github"));
     }
 }
