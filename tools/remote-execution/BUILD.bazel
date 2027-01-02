@@ -331,7 +331,6 @@ sh_test(
         "nativelink/headcrash-worker/host/prometheus.service.d/50-coordinator.conf",
         "nativelink/headcrash-worker/nativelink-worker.service",
         "nativelink/headcrash-worker/nativelink-worker.service.d/60-v1.8.conf",
-        "nativelink/headcrash-worker/nativelink-worker.service.d/memory.conf",
         "nativelink/headcrash-worker/worker.json5",
         "nativelink/hub.json5",
         "nativelink/hub-health.sh",

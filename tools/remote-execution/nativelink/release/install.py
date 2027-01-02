@@ -587,7 +587,8 @@ class Installation:
             self.signature(directory / "nativelink")
         return directory
 
-    def write_installation(self, directory, verify_signature=True, preserve_binary=False):
+    def write_installation(self, directory, verify_signature=True, preserve_binary=False,
+                           restore_record=None):
         if verify_signature:
             self.signature(directory / "nativelink")
         if self.mac and log_service.uses_logger((directory / "service").read_bytes()):
@@ -597,6 +598,8 @@ class Installation:
         # Publish the worker service only after all of its dependencies exist.
         files = {"nativelink": (self.root / "nativelink", 0o755), **self.managed}
         files["service"] = files.pop("service")
+        recorded_files = set((restore_record or {}).get("files", ()))
+        recorded_absent = set((restore_record or {}).get("absent_files", ()))
         for name, (destination, mode) in files.items():
             if name == "nativelink" and preserve_binary:
                 if digest(self.root / name) != digest(directory / name):
@@ -609,6 +612,15 @@ class Installation:
                     raise RuntimeError(f"Installed checksum mismatch: {name}")
             elif name in {"nativelink", "service"}:
                 raise RuntimeError(f"Missing managed file: {name}")
+            elif (
+                name == memory_limits.DROPIN_NAME
+                and restore_record is not None
+                and name not in recorded_files
+                and name not in recorded_absent
+            ):
+                # Snapshots taken before memory.conf was managed mention it in
+                # neither files nor absent_files. Leave the live drop-in in place.
+                continue
             else:
                 destination.unlink(missing_ok=True)
         if self.mac:
@@ -682,7 +694,8 @@ class Installation:
         except (RuntimeError, OSError) as error:
             print(f"Recovery after scheduler failure: {error}", flush=True)
         self.stop()
-        self.write_installation(directory, verify_signature=not is_bootstrap)
+        self.write_installation(
+            directory, verify_signature=not is_bootstrap, restore_record=snapshot)
         self.start(expected_memory=restored_memory)
         self.scheduler.healthy(
             self.host, self.recovery_probe(probe_release), old_id,

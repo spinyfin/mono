@@ -604,7 +604,7 @@ Azure Spot boundaries:
 
 - [ ] Shrink the integrated GPU's reserved memory (AMD Beelink only) {#a9 who=at-mac hosts=beelink-ser}
 
-  The Beelink SER ships reserving 32 GB of RAM for the iGPU, which a headless server never uses. Advanced › AMD CBS › NBIO Common Options › GFX Configuration › **UMA Frame Buffer Size** → 512M (anything from 512M to 2G is fine). On headcrash this raised usable memory from about 30 to about 61 GiB (2026-12-08); the memory budgets in J and the repo's `memory.conf` assume it. On empiricist it would recover a few GiB more and has not been done. While in setup, check that Secure Boot does not block the install (guess: may need to be off on a new Beelink; diziet and zoologist boot with it on).
+  The Beelink SER ships reserving 32 GB of RAM for the iGPU, which a headless server never uses. Advanced › AMD CBS › NBIO Common Options › GFX Configuration › **UMA Frame Buffer Size** → 512M (anything from 512M to 2G is fine). On headcrash this raised usable memory from about 30 to about 61 GiB (2026-12-08); the memory budgets in J and `hosts.json` assume it. On empiricist it would recover a few GiB more and has not been done. While in setup, check that Secure Boot does not block the install (guess: may need to be off on a new Beelink; diziet and zoologist boot with it on).
 
 - [ ] Install Ubuntu Server 26.04 LTS {#a10 who=at-mac hosts=beelink-ser,nuc11}
 
@@ -2695,7 +2695,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
 - [ ] Write `worker.json5` for this host {#j13 who=claude hosts=beelink-ser,nuc11}
 
-  As `bduff`, choose the F7 path, slots and cap. Use the repository renderer so the sandbox, Linux routing and compression match release behavior. This overwrites only the initial config and saves its inventory record. After J17, use N2 for changes.
+  As `bduff`, choose the F7 path, slots and cap. Use the repository renderer so the sandbox, Linux routing and compression match release behavior. If `~/mono-re/.../release/hosts.json` already has this host, copy its `memory_high_gib` / `memory_max_gib` / `memory_override_reason` fields so the override stays declared only in the inventory and reaches `config.render()` and `bootstrap-host.json`. This overwrites only the initial config and saves its inventory record. After J17, use N2 for changes.
 
   ```sh
   HOST='<host>' SLOTS='<slots>' CAP='150000000000' DATA='<absolute-worker-data-path>' python3 - <<'PY'
@@ -2722,6 +2722,13 @@ Slots: start at the value for the host's class and raise only after a day of rea
       ram_gib=memory_limits.read_meminfo_ram_gib(),
       agents=agents,
   )
+  inventory_path = source / 'release' / 'hosts.json'
+  if inventory_path.is_file():
+      existing = next((h for h in json.loads(inventory_path.read_text()).get('hosts', []) if h.get('name') == name), None)
+      if existing:
+          for key in ('memory_high_gib', 'memory_max_gib', 'memory_override_reason'):
+              if key in existing:
+                  host[key] = existing[key]
   assert host['slots'] > 0 and host['store_cap'] > 0 and Path(host['data']).is_absolute()
   Path(host['data']).mkdir(parents=True, exist_ok=True)
   dest = home / 'nativelink'

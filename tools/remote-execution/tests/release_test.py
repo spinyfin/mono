@@ -383,6 +383,35 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         scheduler.set_drain = set_drain
         return scheduler
 
+    def linux_host_dict(self, **updates):
+        host = {
+            "name": "fixture",
+            "platform": "linux-x86_64",
+            "user": "bduff",
+            "home": "/home/bduff",
+            "hub_host": "127.0.0.1",
+            "remote_cache_compression": False,
+            "slots": 16,
+            "store_cap": 150000000000,
+            "data": "/mnt/ssd/nativelink-linux-worker/v1.8",
+            "ram_gib": 60,
+            "agents": 2,
+        }
+        for key, value in updates.items():
+            if value is None:
+                host.pop(key, None)
+            else:
+                host[key] = value
+        return host
+
+    def linux_fleet(self, host):
+        return {
+            "hub": "headcrash",
+            "controller_user": "nativelink-publisher",
+            "admin": "http://127.0.0.1:50071",
+            "hosts": [host],
+        }
+
     def linux_transaction(self, slots=None, scheduler=None):
         _, release = self.package(version="1-" + "d" * 40, platform="linux-x86_64")
         host = copy.deepcopy(next(h for h in self.fleet["hosts"] if h["name"] == "headcrash"))
@@ -2081,25 +2110,27 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         instance.stop.assert_not_called()
 
     def test_linux_memory_limits_derivation_override_and_inventory_ram_guard(self):
-        linux_hosts = {
-            h["name"]: h for h in self.fleet["hosts"] if h["platform"].startswith("linux")
-        }
-        expected = {
-            "headcrash": (32, 36),
-            "empiricist": (40, 44),
-            "zoologist": (6, 8),
-            "diziet": (6, 8),
-            "ethicsgradient": (36, 40),
-        }
-        self.assertEqual(set(linux_hosts), set(expected))
-        for name, (high, hard) in expected.items():
-            with self.subTest(host=name):
-                host = linux_hosts[name]
-                self.assertEqual(memory_limits.compute_limits(host), (high, hard))
-                rendered = config.render(host, SOURCE)["memory.conf"].decode()
+        linux_hosts = [
+            h for h in self.fleet["hosts"] if h["platform"].startswith("linux")
+        ]
+        _, linux_release = self.package(version="77-" + "b" * 40, platform="linux-x86_64")
+        manifest = bundle.verify(linux_release)
+        self.assertIn("runtime/memory_limits.py", manifest["files"])
+        for host in linux_hosts:
+            with self.subTest(host=host["name"]):
+                high, hard = memory_limits.compute_limits(host)
+                if "memory_high_gib" in host:
+                    self.assertEqual(
+                        (high, hard), (host["memory_high_gib"], host["memory_max_gib"])
+                    )
+                else:
+                    self.assertEqual((high, hard), memory_limits.derived_limits_gib(host["slots"]))
+                dropin = memory_limits.render_dropin(high, hard)
+                self.assertEqual(config.render(host, SOURCE)["memory.conf"].decode(), dropin)
+                self.assertIn(f"hosts/{host['name']}/memory.conf", manifest["files"])
                 self.assertEqual(
-                    rendered,
-                    f"[Service]\nMemoryHigh={high}G\nMemoryMax={hard}G\nOOMScoreAdjust=300\n",
+                    (linux_release / "hosts" / host["name"] / "memory.conf").read_text(),
+                    dropin,
                 )
         # Per-slot rule boundary values.
         for slots, pair in (
@@ -2113,23 +2144,32 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         ):
             self.assertEqual(memory_limits.derived_limits_gib(slots), pair)
 
-        # Without its explicit override, ethicsgradient at 24 slots fails the RAM guard.
-        eg = copy.deepcopy(linux_hosts["ethicsgradient"])
-        self.assertTrue(eg.pop("memory_override_reason").strip())
-        eg.pop("memory_high_gib")
-        eg.pop("memory_max_gib")
-        with self.assertRaisesRegex(ValueError, "exceeds declared RAM budget 45G"):
-            memory_limits.compute_limits(eg)
+        # 24 slots on 60 GiB with 6 agents: derived 48G/52G exceeds budget 45G.
+        ungarded = self.linux_host_dict(slots=24, ram_gib=60, agents=6)
+        with self.assertRaisesRegex(ValueError, "exceeds declared RAM budget"):
+            memory_limits.compute_limits(ungarded)
+        overridden = self.linux_host_dict(
+            slots=24,
+            ram_gib=60,
+            agents=6,
+            memory_high_gib=36,
+            memory_max_gib=40,
+            memory_override_reason="keep measured 20-slot limits",
+        )
+        self.assertEqual(memory_limits.compute_limits(overridden), (36, 40))
+        self.assertEqual(
+            config.render(overridden, SOURCE)["memory.conf"].decode(),
+            memory_limits.render_dropin(36, 40),
+        )
 
         # headcrash carries the extra +8 GiB hub reserve (60 - (3 + 2*2 + 8) = 45).
-        hc = copy.deepcopy(linux_hosts["headcrash"])
-        hc["slots"] = 21  # 42G / 46G > 45G budget
-        with self.assertRaisesRegex(ValueError, "exceeds declared RAM budget 45G"):
+        hc = self.linux_host_dict(name="headcrash", slots=21, ram_gib=60, agents=2)
+        with self.assertRaisesRegex(ValueError, "exceeds declared RAM budget"):
             memory_limits.compute_limits(hc)
         hc["ram_gib"] = 61  # 61 - 15 = 46G budget
         self.assertEqual(memory_limits.compute_limits(hc), (42, 46))
 
-        # Invalid inventory fields fail closed.
+        # Invalid inventory fields fail closed on a fixture host, not live values.
         invalid_cases = [
             ({"ram_gib": None}, "ram_gib"),
             ({"ram_gib": 0}, "ram_gib"),
@@ -2148,38 +2188,20 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
             ),
             ({"memory_override_reason": "unused reason"}, "requires memory_high_gib"),
             (
-                {"memory_high_gib": 44, "memory_max_gib": 48, "memory_override_reason": "too big"},
-                "exceeds declared RAM budget 45G",
+                {"memory_high_gib": 54, "memory_max_gib": 56, "memory_override_reason": "too big"},
+                "exceeds declared RAM budget",
             ),
         ]
         for updates, message in invalid_cases:
             with self.subTest(updates=updates):
-                fleet = copy.deepcopy(self.fleet)
-                target = next(h for h in fleet["hosts"] if h["name"] == "headcrash")
-                for key, value in updates.items():
-                    if value is None:
-                        target.pop(key, None)
-                    else:
-                        target[key] = value
                 path = self.root / "bad-memory-hosts.json"
-                path.write_text(json.dumps(fleet))
+                path.write_text(json.dumps(self.linux_fleet(self.linux_host_dict(**updates))))
                 with self.assertRaisesRegex(ValueError, message):
                     config.inventory(path)
 
         # Spot workers are managed outside hosts.json static fleet and omit memory.conf.
-        spot_rendered = config.render({**linux_hosts["empiricist"], "tier": "spot"}, SOURCE)
+        spot_rendered = config.render({**linux_hosts[0], "tier": "spot"}, SOURCE)
         self.assertNotIn("memory.conf", spot_rendered)
-
-        # Bundle packs runtime/memory_limits.py and hosts/<linux>/memory.conf.
-        _, linux_release = self.package(version="77-" + "b" * 40, platform="linux-x86_64")
-        manifest = bundle.verify(linux_release)
-        self.assertIn("runtime/memory_limits.py", manifest["files"])
-        for name, (high, hard) in expected.items():
-            self.assertIn(f"hosts/{name}/memory.conf", manifest["files"])
-            self.assertEqual(
-                (linux_release / "hosts" / name / "memory.conf").read_text(),
-                memory_limits.render_dropin(high, hard),
-            )
 
     def test_linux_preflight_checks_live_meminfo_and_start_verifies_systemctl(self):
         instance = self.linux_transaction()
@@ -2293,16 +2315,22 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         self.assertEqual(memory_conf.read_text(), memory_limits.render_dropin(24, 27))
         self.assertNotIn("pending", cand.state)
 
-        # Recovering a legacy snapshot without memory.conf unlinks it cleanly.
+        # Recovering a legacy snapshot that never mentioned memory.conf leaves
+        # the installed drop-in in place.
         legacy = copy.deepcopy(cand.state["previous"])
         legacy_dir = Path(legacy["directory"])
         if (legacy_dir / "memory.conf").exists():
             (legacy_dir / "memory.conf").unlink()
-            legacy["files"].pop("memory.conf")
-            legacy["absent_files"] = sorted({*legacy.get("absent_files", []), "memory.conf"})
+        legacy["files"].pop("memory.conf", None)
+        legacy["absent_files"] = sorted(
+            name for name in legacy.get("absent_files", []) if name != "memory.conf"
+        )
+        self.assertNotIn("memory.conf", legacy["files"])
+        self.assertNotIn("memory.conf", legacy["absent_files"])
         with patch.object(install, "run", return_value="") as mocked_run:
             cand.recover(legacy)
-        self.assertFalse(memory_conf.exists())
+        self.assertTrue(memory_conf.exists())
+        self.assertEqual(memory_conf.read_text(), memory_limits.render_dropin(24, 27))
         self.assertFalse(
             any(call.args[:3] == ("systemctl", "--user", "show") for call in mocked_run.call_args_list)
         )
