@@ -6,7 +6,7 @@ The merge-commit remeasurement below is the elapsed-time check for that conversi
 
 ## Merge-commit remeasurement
 
-Verdict: still not distinguishable from noise for both edits — app-edit median worker execution fell 51.769 s (14.32%) and elapsed fell 0.511 s (0.85%); shared-edit median worker execution fell 69.252 s (13.98%) and elapsed fell 2.031 s (2.18%). App library/metadata/Clippy execution fell in all twelve pairs (medians −51.03% and −52.18%). Worker execution fell in five of six pairs for each edit. Elapsed time was lower on the candidate in only three app pairs and two shared pairs, so the speedup rule is unmet. Summed queue was under 1 s in twenty of twenty-four builds, so waiting for workers does not explain the elapsed mix. Elapsed-delta IQR was 42.982 s (app) and 51.398 s (shared). Detecting a repeatable elapsed speedup on this sample would have required a uniform candidate-elapsed reduction of just over 9.621 s for app edits and just over 35.433 s for shared edits.
+Verdict: still not distinguishable from noise for both edits — app-edit differences between tree medians were −51.769 s (−14.32%) for worker execution and −0.511 s (−0.85%) for elapsed; shared-edit differences between tree medians were −69.252 s (−13.98%) for worker execution and −2.031 s (−2.18%) for elapsed. Across matched pairs, the median paired differences were −1.737 s elapsed / −46.546 s worker (app) and +12.663 s elapsed / −64.115 s worker (shared); the typical matched shared-edit pair was therefore slower on the candidate. App library/metadata/Clippy execution fell in all twelve pairs (medians −51.03% and −52.18%). Worker execution fell in five of six pairs for each edit. Elapsed time was lower on the candidate in only three app pairs and two shared pairs, so the speedup rule is unmet. Summed queue was under 1 s in twenty-one of twenty-four builds, so waiting for workers does not explain the elapsed mix. Elapsed-delta IQR (exclusive `(n+1)p` quartiles) was 42.982 s (app) and 51.398 s (shared). Beyond the observed results, meeting the elapsed median and majority clauses on this sample would have required an additional uniform candidate-elapsed reduction of just over 9.621 s for app edits and just over 35.433 s for shared edits. Added after sampling as a spread-based resolution check: centring each edit's paired elapsed differences on their median and applying the 5-of-6 clause alone requires a shift of just over 11.358 s (app) and just over 22.771 s (shared).
 
 Compare two fixed trees and no later default-branch changes:
 
@@ -45,9 +45,9 @@ A penalty names the build steps that cause it. This pull request does not revert
 
 The pass rule above was written before any timed build of this cohort. All twenty-four measured commands and all twenty-four warm-ups exited 0. No infrastructure failures. Cached Rust/metadata/Clippy spawns in the measured logs: 0. App edits executed 40 versus 37 Rust/metadata/Clippy actions, removing the `app:app_test_support` library, metadata, and Clippy actions. Shared edits executed 70 versus 69. Times below are seconds.
 
-**App edit.** Repeatable speedup: no (elapsed lower in 3 of 6 pairs). Penalty: no. No penalty: no (three elapsed increases are not queue-explained). **Still not distinguishable from noise.** Median worker execution 361.409 → 309.639. Median elapsed 60.292 → 59.781. Worker execution was lower on the candidate in 5 of 6 pairs; elapsed was lower in 3 of 6. Elapsed-delta IQR 42.982 s; worker-delta IQR 83.362 s. Worker execution already meets the speedup clauses. The smallest uniform candidate-elapsed reduction that would have met the elapsed median and majority clauses is just over 9.621 s, the app/6 elapsed regression.
+**App edit.** Repeatable speedup: no (elapsed lower in 3 of 6 pairs). Penalty: no. No penalty: no (three elapsed increases are not queue-explained under the registered heuristic). **Still not distinguishable from noise.** Median worker execution 361.409 → 309.639 (difference between tree medians −51.769 s). Median elapsed 60.292 → 59.781 (difference between tree medians −0.511 s). Median paired differences: elapsed −1.737 s, worker execution −46.546 s. Worker execution was lower on the candidate in 5 of 6 pairs; elapsed was lower in 3 of 6. Paired elapsed range: −60.484 to +60.744 s. Using the exclusive `(n+1)p` quartile method (`statistics.quantiles(method="exclusive")`), elapsed-delta IQR was 42.982 s and worker-delta IQR was 83.362 s (linear interpolation gives 14.246 s and 33.987 s). Worker execution already meets the speedup clauses. Beyond the observed results, the smallest additional uniform candidate-elapsed reduction that would have met the elapsed median and majority clauses is just over 9.621 s, the app/6 elapsed regression (this is the extra reduction beyond observed deltas, not the sample's resolution). Added after sampling, the smallest effect this sample could have detected given its spread — by centring the paired elapsed differences on their median (−1.7365 s exact) and applying the 5-of-6 clause alone — is a shift of just over 11.358 s.
 
-**Shared edit.** Repeatable speedup: no (elapsed lower in 2 of 6 pairs). Penalty: no. No penalty: no (four elapsed increases are not queue-explained). **Still not distinguishable from noise.** Median worker execution 495.534 → 426.281. Median elapsed 93.227 → 91.196. Worker execution was lower on the candidate in 5 of 6 pairs; elapsed was lower in 2 of 6. Elapsed-delta IQR 51.398 s; worker-delta IQR 68.064 s. Worker execution already meets the speedup clauses. The smallest uniform candidate-elapsed reduction that would have met the elapsed median and majority clauses is just over 35.433 s, the shared/4 elapsed regression.
+**Shared edit.** Repeatable speedup: no (elapsed lower in 2 of 6 pairs). Penalty: no. No penalty: no (four elapsed increases are not queue-explained under the registered heuristic). **Still not distinguishable from noise.** Median worker execution 495.534 → 426.281 (difference between tree medians −69.252 s). Median elapsed 93.227 → 91.196 (difference between tree medians −2.031 s). Median paired differences: elapsed +12.663 s, worker execution −64.115 s. Worker execution was lower on the candidate in 5 of 6 pairs; elapsed was lower in 2 of 6. Paired elapsed range: −41.934 to +54.411 s. Using the exclusive `(n+1)p` quartile method (`statistics.quantiles(method="exclusive")`), elapsed-delta IQR was 51.398 s and worker-delta IQR was 68.064 s (linear interpolation gives 31.399 s and 28.118 s). Worker execution already meets the speedup clauses. Beyond the observed results, the smallest additional uniform candidate-elapsed reduction that would have met the elapsed median and majority clauses is just over 35.433 s, the shared/4 elapsed regression (this is the extra reduction beyond observed deltas, not the sample's resolution). Added after sampling, the smallest effect this sample could have detected given its spread — by centring the paired elapsed differences on their median (+12.6625 s exact) and applying the 5-of-6 clause alone — is a shift of just over 22.771 s.
 
 | Edit   | Metric                         | Baseline median | Candidate median |            Change |
 | ------ | ------------------------------ | --------------: | ---------------: | ----------------: |
@@ -93,24 +93,29 @@ The pass rule above was written before any timed build of this cohort. All twent
 
 #### Paired changes
 
-Queue-accounted elapsed is how much of that pair's elapsed difference waiting for workers can cover. Residual elapsed is the rest.
+The queue-accounted and residual columns below implement the **registered queue heuristic** (difference of summed parallel `queueTime`, clipped to Δe). Because summed queue includes overlapping and off-critical-path waits, these columns are not a measured contribution of waiting to elapsed time or a strict bound on it.
 
-| Edit/pair | Elapsed change | Queue-accounted elapsed | Residual elapsed | Worker-execution change | App library + Clippy change |
-| --------- | -------------: | ----------------------: | ---------------: | ----------------------: | --------------------------: |
-| app/1     |        -60.484 |                 -60.484 |            0.000 |                -103.888 |                     -66.817 |
-| app/2     |        +60.744 |                 +10.362 |          +50.382 |                +110.525 |                     -24.740 |
-| app/3     |         -7.279 |                  -0.011 |           -7.268 |                 -55.002 |                     -92.616 |
-| app/4     |         +1.406 |                   0.000 |           +1.406 |                 -65.010 |                     -81.854 |
-| app/5     |         -4.879 |                  -0.003 |           -4.876 |                 -25.332 |                     -61.615 |
-| app/6     |         +9.621 |                   0.000 |           +9.621 |                 -38.090 |                     -76.361 |
-| shared/1  |        +54.411 |                  +0.066 |          +54.345 |                 -72.631 |                     -92.288 |
-| shared/2  |         +4.486 |                  +0.038 |           +4.448 |                 -55.599 |                     -66.349 |
-| shared/3  |        +20.839 |                  +0.159 |          +20.680 |                  +6.211 |                     -59.643 |
-| shared/4  |        +35.433 |                   0.000 |          +35.433 |                -170.608 |                    -107.875 |
-| shared/5  |        -41.934 |                   0.000 |          -41.934 |                 -85.159 |                     -84.354 |
-| shared/6  |         -0.982 |                  -0.007 |           -0.975 |                 -53.346 |                     -64.538 |
+| Edit/pair | Elapsed change | Queue heuristic (clipped Δq) | Residual (heuristic) | Worker-execution change | App library + Clippy change |
+| --------- | -------------: | ---------------------------: | -------------------: | ----------------------: | --------------------------: |
+| app/1     |        -60.484 |                      -60.484 |                0.000 |                -103.888 |                     -66.817 |
+| app/2     |        +60.744 |                      +10.362 |              +50.382 |                +110.525 |                     -24.740 |
+| app/3     |         -7.279 |                       -0.011 |               -7.268 |                 -55.002 |                     -92.616 |
+| app/4     |         +1.406 |                        0.000 |               +1.406 |                 -65.010 |                     -81.854 |
+| app/5     |         -4.879 |                       -0.003 |               -4.876 |                 -25.332 |                     -61.615 |
+| app/6     |         +9.621 |                        0.000 |               +9.621 |                 -38.090 |                     -76.361 |
+| shared/1  |        +54.411 |                       +0.066 |              +54.345 |                 -72.631 |                     -92.288 |
+| shared/2  |         +4.486 |                       +0.038 |               +4.448 |                 -55.599 |                     -66.349 |
+| shared/3  |        +20.839 |                       +0.159 |              +20.680 |                  +6.211 |                     -59.643 |
+| shared/4  |        +35.433 |                        0.000 |              +35.433 |                -170.608 |                    -107.875 |
+| shared/5  |        -41.934 |                        0.000 |              -41.934 |                 -85.159 |                     -84.354 |
+| shared/6  |         -0.982 |                       -0.007 |               -0.975 |                 -53.346 |                     -64.538 |
 
-App/1 is the only pair whose entire elapsed move is queue-explained (baseline summed queue 73.201 s). App/2's elapsed increase is mostly residual: candidate worker execution rose 110.525 s even though app library/Clippy work still fell 24.740 s. Shared elapsed increases are residual; summed queue on both trees stayed under 1.4 s.
+Under the registered heuristic, app/1 is the only pair flagged as fully queue-explained (baseline summed queue 73.201 s). Matching each critical-path component in the recorded Bazel profiles to its execution-log `queueTime` shows much smaller critical-path waiting:
+
+- **app/1:** `app-base-1` critical-path `queueTime` was 9.847 s (9.798 s on `//tools/boss/engine/core:engine_lib` `RustcMetadata`); `app-head-1` was 0.019 s (difference −9.828 s). Most of the remaining critical-path difference on `app-base-1` was `processOutputsTime` (112.833 s vs 65.150 s on `app-head-1`) alongside `executionWallTime` (68.866 s vs 46.587 s).
+- **app/2:** `app-base-2` critical-path `queueTime` was 0.027 s; `app-head-2` was 0.429 s (difference +0.402 s). The larger queues on `app-head-2` (`app_test` Clippy 4.626 s, `app_test` Rustc 3.202 s, `app` Clippy 2.140 s) were off the critical path. Critical-path `processOutputsTime` was 26.005 s vs 47.994 s and `executionWallTime` was 44.839 s vs 73.417 s.
+
+Shared elapsed increases are residual under the heuristic; summed queue on both trees stayed under 1.4 s.
 
 #### Invocation records
 
