@@ -220,9 +220,10 @@ impl WorkerCompletionHandler {
                     && let Some(detail) =
                         self.ordinary_revision_unpublished_detail(execution, pr_url, delivered_head.as_deref(), false)
                 {
-                    if !self
-                        .finalize_worker_failure(execution, &detail, WorkerFailureBasis::DeliveredWithoutPr)
-                        .await
+                    if !on_heap(|| {
+                        self.finalize_worker_failure(execution, &detail, WorkerFailureBasis::DeliveredWithoutPr)
+                    })
+                    .await
                     {
                         return ConflictDeliveryDecision::Failed(StopOutcome::DbError);
                     }
