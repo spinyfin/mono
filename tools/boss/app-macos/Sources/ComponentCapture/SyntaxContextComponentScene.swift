@@ -76,7 +76,7 @@ enum SyntaxContextComponentScene {
                                               ? [changed, neighbour("next.txt")]
                                               : [neighbour("introduction.txt"), changed, neighbour("next.txt")])
             return AnyView(PRDiffContent(
-                url: snapshot.prUrl, state: .loaded(snapshot), nativeViewerEnabled: true,
+                url: snapshot.prUrl, state: .loaded(snapshot),
                 contentsOverride: FixtureContents(path: fixture.path,
                                                   old: context.state == "fallback" ? nil : Data(fixture.old.utf8)),
                 refresh: {}))
